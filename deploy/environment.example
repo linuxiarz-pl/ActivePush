@@ -1,0 +1,12 @@
+# /etc/active-push/environment - read by the systemd unit (KEY=value, no shell syntax).
+# All runtime settings (IMAP, SMTP, CalDAV, policies, security…) are managed in the panel.
+ACTIVE_PUSH_DATA_DIR=/var/lib/active-push
+ACTIVE_PUSH_EAS_LISTEN=127.0.0.1:8081
+ACTIVE_PUSH_ADMIN_LISTEN=127.0.0.1:9091
+# Expose the panel on the network (only with TLS and allowed_networks set in the panel):
+# ACTIVE_PUSH_ALLOW_REMOTE_ADMIN=true
+# ACTIVE_PUSH_ADMIN_LISTEN=0.0.0.0:9091
+# ACTIVE_PUSH_ADMIN_TLS_CERT=/etc/active-push/tls/fullchain.pem
+# ACTIVE_PUSH_ADMIN_TLS_KEY=/etc/active-push/tls/privkey.pem
+# ACTIVE_PUSH_LOG_JSON=true
+RUST_LOG=active_push=info,warn

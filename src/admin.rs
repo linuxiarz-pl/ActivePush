@@ -1,0 +1,1254 @@
+//! Administration panel: authentication, JSON API, live events (SSE), Prometheus metrics.
+
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+use argon2::password_hash::{
+    rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString,
+};
+use argon2::Argon2;
+use axum::body::Body;
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::stream::Stream;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sqlx::Row;
+
+use crate::app::App;
+use crate::backend::dav::DavKind;
+use crate::db::{self, DeviceField};
+use crate::util::{self, now, sha256_hex};
+
+const SESSION_COOKIE: &str = "ap_session";
+
+// ------------------------------------------------------------------ static assets
+
+const INDEX_HTML: &str = include_str!("../web/index.html");
+const APP_JS: &str = include_str!("../web/app.js");
+const STYLE_CSS: &str = include_str!("../web/style.css");
+const FAVICON: &str = include_str!("../web/favicon.svg");
+
+fn asset(ct: &'static str, body: &'static str) -> Response {
+    let mut r = Response::new(Body::from(body));
+    r.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    r
+}
+
+// ------------------------------------------------------------------ password helpers
+
+pub fn hash_password(pw: &str) -> anyhow::Result<String> {
+    let salt = SaltString::generate(&mut OsRng);
+    Argon2::default()
+        .hash_password(pw.as_bytes(), &salt)
+        .map(|h| h.to_string())
+        .map_err(|e| anyhow::anyhow!("hash: {e}"))
+}
+
+pub fn verify_password(pw: &str, hash: &str) -> bool {
+    PasswordHash::new(hash)
+        .map(|h| Argon2::default().verify_password(pw.as_bytes(), &h).is_ok())
+        .unwrap_or(false)
+}
+
+pub fn password_ok(pw: &str) -> Result<(), &'static str> {
+    if pw.chars().count() < 12 {
+        return Err("Password must have at least 12 characters");
+    }
+    if pw.len() > 256 {
+        return Err("Password too long");
+    }
+    Ok(())
+}
+
+fn valid_admin_name(u: &str) -> bool {
+    (3..=64).contains(&u.len())
+        && u.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+// ------------------------------------------------------------------ sessions
+
+#[derive(Clone)]
+struct AdminSession {
+    admin_id: i64,
+    username: String,
+    csrf: String,
+}
+
+fn cookie_token(h: &HeaderMap) -> Option<String> {
+    let c = h.get(header::COOKIE)?.to_str().ok()?;
+    c.split(';').find_map(|kv| {
+        let (k, v) = kv.trim().split_once('=')?;
+        (k == SESSION_COOKIE && v.len() == 64 && v.chars().all(|c| c.is_ascii_hexdigit()))
+            .then(|| v.to_string())
+    })
+}
+
+async fn load_session(app: &App, h: &HeaderMap) -> Option<AdminSession> {
+    let tok = cookie_token(h)?;
+    let th = sha256_hex(tok.as_bytes());
+    let r = sqlx::query(
+        "SELECT s.admin_id, s.csrf, a.username FROM admin_sessions s JOIN admins a ON a.id = s.admin_id WHERE s.token_hash = ? AND s.expires_at > ?",
+    )
+    .bind(&th)
+    .bind(now())
+    .fetch_optional(&app.db)
+    .await
+    .ok()??;
+    let ttl = app.settings().panel.session_ttl_minutes.max(5) as i64 * 60;
+    let _ =
+        sqlx::query("UPDATE admin_sessions SET last_seen = ?, expires_at = ? WHERE token_hash = ?")
+            .bind(now())
+            .bind(now() + ttl)
+            .bind(&th)
+            .execute(&app.db)
+            .await;
+    Some(AdminSession {
+        admin_id: r.get(0),
+        csrf: r.get(1),
+        username: r.get(2),
+    })
+}
+
+fn is_https(app: &App, h: &HeaderMap) -> bool {
+    app.boot.admin_tls.is_some()
+        || h.get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.eq_ignore_ascii_case("https"))
+            .unwrap_or(false)
+}
+
+fn session_cookie(token: &str, secure: bool, max_age: i64) -> HeaderValue {
+    let s = format!(
+        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{}",
+        if secure { "; Secure" } else { "" }
+    );
+    HeaderValue::from_str(&s).unwrap()
+}
+
+fn peer_ip(app: &App, peer: SocketAddr, h: &HeaderMap) -> String {
+    crate::eas::client_ip(peer, h, &app.settings()).to_string()
+}
+
+fn err(status: StatusCode, msg: &str) -> Response {
+    (status, Json(json!({ "error": msg }))).into_response()
+}
+
+// ------------------------------------------------------------------ middleware
+
+async fn security_headers(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let nets = app.settings().panel.allowed_networks.clone();
+    if !nets.is_empty() {
+        let ip = util::normalize(peer.ip());
+        if !util::ip_in_any(&ip, &nets) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+    let mut r = next.run(req).await;
+    let h = r.headers_mut();
+    h.insert(
+        "Content-Security-Policy",
+        HeaderValue::from_static("default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"),
+    );
+    h.insert(
+        "X-Content-Type-Options",
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert("X-Frame-Options", HeaderValue::from_static("DENY"));
+    h.insert("Referrer-Policy", HeaderValue::from_static("no-referrer"));
+    h.insert(
+        "Cross-Origin-Opener-Policy",
+        HeaderValue::from_static("same-origin"),
+    );
+    h.insert(
+        "Permissions-Policy",
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+    );
+    r
+}
+
+/// Requires a valid session; non-GET requests also require the CSRF header.
+async fn require_auth(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Response {
+    let Some(sess) = load_session(&app, req.headers()).await else {
+        return err(StatusCode::UNAUTHORIZED, "not authenticated");
+    };
+    if req.method() != Method::GET && req.method() != Method::HEAD {
+        let ok = req
+            .headers()
+            .get("x-csrf-token")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| util::ct_eq(v.as_bytes(), sess.csrf.as_bytes()))
+            .unwrap_or(false);
+        if !ok {
+            return err(StatusCode::FORBIDDEN, "CSRF token missing or invalid");
+        }
+    }
+    req.extensions_mut().insert(sess);
+    next.run(req).await
+}
+
+// ------------------------------------------------------------------ router
+
+pub fn router(app: Arc<App>) -> Router {
+    let api = Router::new()
+        .route("/api/overview", get(overview))
+        .route("/api/timeseries", get(timeseries))
+        .route("/api/stats/hourly", get(hourly))
+        .route("/api/live", get(live))
+        .route("/api/events", get(events))
+        .route("/api/devices", get(devices))
+        .route("/api/devices/{id}", get(device_detail))
+        .route("/api/devices/{id}/{action}", post(device_action))
+        .route("/api/users", get(users))
+        .route("/api/settings", get(get_settings).put(put_settings))
+        .route("/api/test/{what}", post(test_backend))
+        .route("/api/logs", get(logs))
+        .route("/api/audit", get(audit))
+        .route("/api/lockouts", get(lockouts))
+        .route("/api/lockouts/unlock", post(unlock))
+        .route("/api/password", post(change_password))
+        .route("/api/logout", post(logout))
+        .route("/api/sessions/revoke-others", post(revoke_others))
+        .route_layer(middleware::from_fn_with_state(app.clone(), require_auth));
+    Router::new()
+        .route(
+            "/",
+            get(|| async { asset("text/html; charset=utf-8", INDEX_HTML) }),
+        )
+        .route(
+            "/app.js",
+            get(|| async { asset("application/javascript; charset=utf-8", APP_JS) }),
+        )
+        .route(
+            "/style.css",
+            get(|| async { asset("text/css; charset=utf-8", STYLE_CSS) }),
+        )
+        .route(
+            "/favicon.svg",
+            get(|| async { asset("image/svg+xml", FAVICON) }),
+        )
+        .route("/api/session", get(session_info))
+        .route("/api/login", post(login))
+        .route("/api/setup", post(setup))
+        .route("/metrics", get(prometheus))
+        .route("/healthz", get(panel_healthz))
+        .merge(api)
+        .layer(middleware::from_fn_with_state(
+            app.clone(),
+            security_headers,
+        ))
+        .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024))
+        .with_state(app)
+}
+
+async fn panel_healthz(State(app): State<Arc<App>>) -> Response {
+    match sqlx::query_scalar::<_, i64>("SELECT 1")
+        .fetch_one(&app.db)
+        .await
+    {
+        Ok(_) => "ok\n".into_response(),
+        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "database unavailable\n").into_response(),
+    }
+}
+
+// ------------------------------------------------------------------ auth endpoints
+
+async fn admin_count(app: &App) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM admins")
+        .fetch_one(&app.db)
+        .await
+        .unwrap_or(0)
+}
+
+async fn session_info(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let setup = admin_count(&app).await == 0;
+    match load_session(&app, &headers).await {
+        Some(s) => Json(json!({
+            "authenticated": true, "username": s.username, "csrf": s.csrf,
+            "version": env!("CARGO_PKG_VERSION"), "setup_required": false,
+            "server_name": app.settings().general.server_name,
+        }))
+        .into_response(),
+        None => Json(json!({
+            "authenticated": false, "setup_required": setup, "version": env!("CARGO_PKG_VERSION"),
+        }))
+        .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct LoginReq {
+    username: String,
+    password: String,
+    #[serde(default)]
+    token: String,
+}
+
+async fn create_session(
+    app: &App,
+    admin_id: i64,
+    ip: &str,
+    ua: &str,
+    secure: bool,
+) -> anyhow::Result<Response> {
+    let token = util::random_token(32);
+    let csrf = util::random_token(24);
+    let ttl = app.settings().panel.session_ttl_minutes.max(5) as i64 * 60;
+    sqlx::query(
+        "INSERT INTO admin_sessions (token_hash, admin_id, csrf, created_at, expires_at, last_seen, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(sha256_hex(token.as_bytes()))
+    .bind(admin_id)
+    .bind(&csrf)
+    .bind(now())
+    .bind(now() + ttl)
+    .bind(now())
+    .bind(ip)
+    .bind(util::truncate_bytes(ua, 200))
+    .execute(&app.db)
+    .await?;
+    sqlx::query("UPDATE admins SET last_login = ? WHERE id = ?")
+        .bind(now())
+        .bind(admin_id)
+        .execute(&app.db)
+        .await?;
+    let mut r = Json(json!({ "ok": true, "csrf": csrf })).into_response();
+    r.headers_mut()
+        .insert(header::SET_COOKIE, session_cookie(&token, secure, ttl));
+    Ok(r)
+}
+
+async fn login(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<LoginReq>,
+) -> Response {
+    let ip = peer_ip(&app, peer, &headers);
+    let key = format!("panel:{ip}");
+    if app.auth.locked_until(&key).is_some() {
+        return err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many failed attempts, try again later",
+        );
+    }
+    let row = sqlx::query("SELECT id, password_hash FROM admins WHERE username = ?")
+        .bind(&req.username)
+        .fetch_optional(&app.db)
+        .await
+        .ok()
+        .flatten();
+    // constant work even for unknown users
+    static DUMMY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let dummy =
+        DUMMY.get_or_init(|| hash_password("dummy-password-for-timing").unwrap_or_default());
+    let (id, hash) = row
+        .map(|r| (r.get::<i64, _>(0), r.get::<String, _>(1)))
+        .unwrap_or((0, dummy.clone()));
+    let ok = verify_password(&req.password, &hash) && id > 0;
+    if !ok {
+        app.auth.fail(&key, 5, 600, 900);
+        tracing::warn!(target: "active_push::auth", "panel login failed user={} ip={ip}", req.username);
+        db::audit(&app.db, &req.username, "panel_login_failed", "", &ip, "").await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        return err(StatusCode::UNAUTHORIZED, "Invalid username or password");
+    }
+    app.auth.success(&key);
+    db::audit(&app.db, &req.username, "panel_login", "", &ip, "").await;
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    create_session(&app, id, &ip, ua, is_https(&app, &headers))
+        .await
+        .unwrap_or_else(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
+}
+
+async fn setup(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<LoginReq>,
+) -> Response {
+    let ip = peer_ip(&app, peer, &headers);
+    let key = format!("setup:{ip}");
+    if app.auth.locked_until(&key).is_some() {
+        return err(StatusCode::TOO_MANY_REQUESTS, "Too many attempts");
+    }
+    if admin_count(&app).await > 0 {
+        return err(StatusCode::CONFLICT, "Administrator already exists");
+    }
+    let stored: Option<(String, i64)> =
+        sqlx::query("SELECT token_hash, expires_at FROM setup_token WHERE id = 1")
+            .fetch_optional(&app.db)
+            .await
+            .ok()
+            .flatten()
+            .map(|r| (r.get(0), r.get(1)));
+    let valid = stored
+        .map(|(h, exp)| {
+            exp > now()
+                && util::ct_eq(
+                    h.as_bytes(),
+                    sha256_hex(req.token.trim().as_bytes()).as_bytes(),
+                )
+        })
+        .unwrap_or(false);
+    if !valid {
+        app.auth.fail(&key, 5, 600, 1800);
+        return err(
+            StatusCode::FORBIDDEN,
+            "Invalid or expired setup token (run: active-push admin setup-token)",
+        );
+    }
+    if !valid_admin_name(&req.username) {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "Username: 3-64 characters A-Z a-z 0-9 _ . -",
+        );
+    }
+    if let Err(e) = password_ok(&req.password) {
+        return err(StatusCode::BAD_REQUEST, e);
+    }
+    let Ok(hash) = hash_password(&req.password) else {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "hash failed");
+    };
+    let r = sqlx::query("INSERT INTO admins (username, password_hash, created_at, password_changed_at) VALUES (?, ?, ?, ?) RETURNING id")
+        .bind(&req.username)
+        .bind(hash)
+        .bind(now())
+        .bind(now())
+        .fetch_one(&app.db)
+        .await;
+    let Ok(row) = r else {
+        return err(StatusCode::CONFLICT, "Could not create administrator");
+    };
+    let _ = sqlx::query("DELETE FROM setup_token")
+        .execute(&app.db)
+        .await;
+    db::audit(
+        &app.db,
+        &req.username,
+        "admin_created",
+        "",
+        &ip,
+        "setup token",
+    )
+    .await;
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    create_session(&app, row.get(0), &ip, ua, is_https(&app, &headers))
+        .await
+        .unwrap_or_else(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
+}
+
+async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if let Some(t) = cookie_token(&headers) {
+        let _ = sqlx::query("DELETE FROM admin_sessions WHERE token_hash = ?")
+            .bind(sha256_hex(t.as_bytes()))
+            .execute(&app.db)
+            .await;
+    }
+    let mut r = Json(json!({"ok": true})).into_response();
+    r.headers_mut().insert(
+        header::SET_COOKIE,
+        session_cookie("", is_https(&app, &headers), 0),
+    );
+    r
+}
+
+#[derive(Deserialize)]
+struct PwChange {
+    current: String,
+    new: String,
+}
+
+async fn change_password(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    axum::Extension(s): axum::Extension<AdminSession>,
+    Json(req): Json<PwChange>,
+) -> Response {
+    let hash: Option<String> = sqlx::query_scalar("SELECT password_hash FROM admins WHERE id = ?")
+        .bind(s.admin_id)
+        .fetch_optional(&app.db)
+        .await
+        .ok()
+        .flatten();
+    if !hash
+        .map(|h| verify_password(&req.current, &h))
+        .unwrap_or(false)
+    {
+        return err(StatusCode::FORBIDDEN, "Current password is wrong");
+    }
+    if let Err(e) = password_ok(&req.new) {
+        return err(StatusCode::BAD_REQUEST, e);
+    }
+    let Ok(h) = hash_password(&req.new) else {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "hash failed");
+    };
+    let _ =
+        sqlx::query("UPDATE admins SET password_hash = ?, password_changed_at = ? WHERE id = ?")
+            .bind(h)
+            .bind(now())
+            .bind(s.admin_id)
+            .execute(&app.db)
+            .await;
+    // revoke all other sessions
+    if let Some(t) = cookie_token(&headers) {
+        let _ = sqlx::query("DELETE FROM admin_sessions WHERE admin_id = ? AND token_hash != ?")
+            .bind(s.admin_id)
+            .bind(sha256_hex(t.as_bytes()))
+            .execute(&app.db)
+            .await;
+    }
+    db::audit(
+        &app.db,
+        &s.username,
+        "password_changed",
+        "",
+        &peer_ip(&app, peer, &headers),
+        "",
+    )
+    .await;
+    Json(json!({"ok": true})).into_response()
+}
+
+async fn revoke_others(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    axum::Extension(s): axum::Extension<AdminSession>,
+) -> Response {
+    if let Some(t) = cookie_token(&headers) {
+        let _ = sqlx::query("DELETE FROM admin_sessions WHERE admin_id = ? AND token_hash != ?")
+            .bind(s.admin_id)
+            .bind(sha256_hex(t.as_bytes()))
+            .execute(&app.db)
+            .await;
+    }
+    Json(json!({"ok": true})).into_response()
+}
+
+// ------------------------------------------------------------------ data endpoints
+
+fn rss_bytes() -> u64 {
+    std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|s| {
+            s.split_whitespace()
+                .nth(1)
+                .and_then(|v| v.parse::<u64>().ok())
+        })
+        .map(|pages| pages * 4096)
+        .unwrap_or(0)
+}
+
+async fn overview(State(app): State<Arc<App>>) -> Response {
+    let c = &app.metrics.c;
+    let s = app.settings();
+    let dev_total: i64 = sqlx::query_scalar("SELECT COUNT(DISTINCT device_id) FROM devices")
+        .fetch_one(&app.db)
+        .await
+        .unwrap_or(0);
+    let dev_24h: i64 =
+        sqlx::query_scalar("SELECT COUNT(DISTINCT device_id) FROM devices WHERE last_seen > ?")
+            .bind(now() - 86400)
+            .fetch_one(&app.db)
+            .await
+            .unwrap_or(0);
+    let partnerships: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices")
+        .fetch_one(&app.db)
+        .await
+        .unwrap_or(0);
+    let users_total: i64 = sqlx::query_scalar("SELECT COUNT(DISTINCT username) FROM devices")
+        .fetch_one(&app.db)
+        .await
+        .unwrap_or(0);
+    let wipes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE wipe_status IN (2, 4)")
+        .fetch_one(&app.db)
+        .await
+        .unwrap_or(0);
+    let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE approved = 0")
+        .fetch_one(&app.db)
+        .await
+        .unwrap_or(0);
+    let mut types: Vec<(String, i64)> = sqlx::query(
+        "SELECT device_type, COUNT(DISTINCT device_id) FROM devices GROUP BY device_type ORDER BY 2 DESC LIMIT 8",
+    )
+    .fetch_all(&app.db)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .map(|r| (r.get(0), r.get(1)))
+    .collect();
+    types.retain(|(t, _)| !t.is_empty());
+    let mut cmds: Vec<(String, crate::metrics::CmdStat)> =
+        app.metrics.commands().into_iter().collect();
+    cmds.sort_by_key(|c| std::cmp::Reverse(c.1.count));
+    Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "server_name": s.general.server_name,
+        "uptime": app.started.elapsed().as_secs(),
+        "started": app.started_ts,
+        "rss": rss_bytes(),
+        "requests": c.requests.load(Ordering::Relaxed),
+        "errors": c.errors.load(Ordering::Relaxed),
+        "auth_failures": c.auth_failures.load(Ordering::Relaxed),
+        "bytes_in": c.bytes_in.load(Ordering::Relaxed),
+        "bytes_out": c.bytes_out.load(Ordering::Relaxed),
+        "items_out": c.items_out.load(Ordering::Relaxed),
+        "items_in": c.items_in.load(Ordering::Relaxed),
+        "mails_sent": c.mails_sent.load(Ordering::Relaxed),
+        "autodiscover": c.autodiscover.load(Ordering::Relaxed),
+        "active_requests": app.metrics.active().len(),
+        "pings": app.metrics.ping_count(),
+        "devices_total": dev_total,
+        "devices_24h": dev_24h,
+        "devices_pending": pending,
+        "wipes_pending": wipes,
+        "users_total": users_total,
+        "partnerships_total": partnerships,
+        "db_bytes": db_size(&app.boot.data_dir, "active-push.db"),
+        "wal_bytes": db_size(&app.boot.data_dir, "active-push.db-wal"),
+        "users_active_15m": app.metrics.users_active(900),
+        "imap_pool": app.pool.size(),
+        "lockouts": app.auth.lockouts().len(),
+        "device_types": types,
+        "commands": cmds,
+        "backends": {
+            "imap": format!("{}:{}", s.imap.host, s.imap.port),
+            "smtp": if s.smtp.method == crate::config::SendMethod::Sendmail { s.smtp.sendmail_path.clone() } else { format!("{}:{}", s.smtp.host, s.smtp.port) },
+            "caldav": if s.caldav.enabled { s.caldav.base_url.clone() } else { String::new() },
+            "carddav": if s.carddav.enabled { s.carddav.base_url.clone() } else { String::new() },
+        },
+        "provisioning": s.provisioning.enabled,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct MinQ {
+    minutes: Option<usize>,
+    hours: Option<i64>,
+}
+
+async fn timeseries(State(app): State<Arc<App>>, Query(q): Query<MinQ>) -> Response {
+    let n = q.minutes.unwrap_or(60).clamp(5, 1440);
+    Json(app.metrics.minutes(n)).into_response()
+}
+
+async fn hourly(State(app): State<Arc<App>>, Query(q): Query<MinQ>) -> Response {
+    // flush first so the current hour is visible
+    app.metrics.flush_hour(&app.db).await;
+    let hours = q.hours.unwrap_or(168).clamp(1, 24 * 90);
+    let rows = sqlx::query(
+        "SELECT hour, requests, errors, auth_failures, bytes_in, bytes_out, items_out, items_in, mails_sent, total_ms, commands FROM stats_hourly WHERE hour >= ? ORDER BY hour",
+    )
+    .bind(now() - hours * 3600)
+    .fetch_all(&app.db)
+    .await
+    .unwrap_or_default();
+    let v: Vec<Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "t": r.get::<i64, _>(0), "requests": r.get::<i64, _>(1), "errors": r.get::<i64, _>(2),
+                "auth_failures": r.get::<i64, _>(3), "bytes_in": r.get::<i64, _>(4), "bytes_out": r.get::<i64, _>(5),
+                "items_out": r.get::<i64, _>(6), "items_in": r.get::<i64, _>(7), "mails_sent": r.get::<i64, _>(8),
+                "total_ms": r.get::<i64, _>(9),
+                "commands": serde_json::from_str::<Value>(&r.get::<String, _>(10)).unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+    Json(v).into_response()
+}
+
+async fn live(State(app): State<Arc<App>>) -> Response {
+    Json(json!({
+        "active": app.metrics.active(),
+        "pings": app.metrics.pings(),
+        "recent": app.metrics.recent(200),
+        "now": now(),
+    }))
+    .into_response()
+}
+
+async fn events(
+    State(app): State<Arc<App>>,
+) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
+    let mut rx = app.metrics.events.subscribe();
+    let shutdown = app.shutdown.clone();
+    let stream = async_stream(move |tx| async move {
+        loop {
+            tokio::select! {
+                ev = rx.recv() => match ev {
+                    Ok(e) => {
+                        let data = serde_json::to_string(&e).unwrap_or_default();
+                        if tx.send(Ok(SseEvent::default().event("request").data(data))).await.is_err() { break; }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                },
+                _ = shutdown.cancelled() => break,
+            }
+        }
+    });
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
+/// Minimal channel-backed stream helper (avoids an extra dependency).
+fn async_stream<F, Fut>(f: F) -> impl Stream<Item = Result<SseEvent, Infallible>>
+where
+    F: FnOnce(tokio::sync::mpsc::Sender<Result<SseEvent, Infallible>>) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    tokio::spawn(f(tx));
+    futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|v| (v, rx)) })
+}
+
+async fn devices(State(app): State<Arc<App>>) -> Response {
+    let pings = app.metrics.pings();
+    match db::device_list(&app.db).await {
+        Ok(list) => {
+            let v: Vec<Value> = list
+                .into_iter()
+                .map(|d| {
+                    let pinging = pings
+                        .iter()
+                        .any(|p| p.device_id == d.device_id && p.user == d.username);
+                    let mut j = serde_json::to_value(&d).unwrap_or_default();
+                    j["pinging"] = json!(pinging);
+                    j["has_recovery_password"] = json!(!d.recovery_password.is_empty());
+                    j
+                })
+                .collect();
+            Json(v).into_response()
+        }
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+async fn device_detail(State(app): State<Arc<App>>, Path(id): Path<i64>) -> Response {
+    let Ok(Some(d)) = db::device_by_id(&app.db, id).await else {
+        return err(StatusCode::NOT_FOUND, "device not found");
+    };
+    let folders = db::folder_stats(&app.db, id).await.unwrap_or_default();
+    let recent: Vec<_> = app
+        .metrics
+        .recent(500)
+        .into_iter()
+        .filter(|e| e.device_id == d.device_id && e.user == d.username)
+        .take(50)
+        .collect();
+    let mut j = serde_json::to_value(&d).unwrap_or_default();
+    j["folders"] = json!(folders);
+    j["recent"] = json!(recent);
+    j["has_recovery_password"] = json!(!d.recovery_password.is_empty());
+    j["pinging"] = json!(app
+        .metrics
+        .pings()
+        .iter()
+        .any(|p| p.device_id == d.device_id && p.user == d.username));
+    Json(j).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct ActionBody {
+    #[serde(default)]
+    notes: String,
+}
+
+async fn device_action(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    axum::Extension(s): axum::Extension<AdminSession>,
+    Path((id, action)): Path<(i64, String)>,
+    body: Option<Json<ActionBody>>,
+) -> Response {
+    let Ok(Some(d)) = db::device_by_id(&app.db, id).await else {
+        return err(StatusCode::NOT_FOUND, "device not found");
+    };
+    let ip = peer_ip(&app, peer, &headers);
+    let key = format!("{}\u{0}{}", d.device_id, d.username);
+    let res = match action.as_str() {
+        "wipe" => {
+            app.metrics.ping_interrupt(&key);
+            db::device_request_wipe(&app.db, id, &s.username, false).await
+        }
+        "cancel-wipe" => {
+            db::device_set_field(
+                &app.db,
+                id,
+                DeviceField::WipeStatus,
+                Some(db::WIPE_NA),
+                None,
+            )
+            .await
+        }
+        "resync" => {
+            app.metrics.ping_interrupt(&key);
+            db::device_reset_states(&app.db, id).await
+        }
+        "reprovision" => {
+            app.metrics.ping_interrupt(&key);
+            db::device_set_field(&app.db, id, DeviceField::PolicyKey, Some(0), None).await
+        }
+        "block" => {
+            app.metrics.ping_interrupt(&key);
+            db::device_set_field(&app.db, id, DeviceField::Blocked, Some(1), None).await
+        }
+        "unblock" => db::device_set_field(&app.db, id, DeviceField::Blocked, Some(0), None).await,
+        "approve" => db::device_set_field(&app.db, id, DeviceField::Approved, Some(1), None).await,
+        "remove" => {
+            app.metrics.ping_interrupt(&key);
+            db::device_delete(&app.db, id).await
+        }
+        "notes" => {
+            let n = body.map(|b| b.0.notes).unwrap_or_default();
+            db::device_set_field(
+                &app.db,
+                id,
+                DeviceField::Notes,
+                None,
+                Some(util::truncate_bytes(&n, 2000)),
+            )
+            .await
+        }
+        "recovery-password" => {
+            db::audit(
+                &app.db,
+                &s.username,
+                "device_recovery_password_viewed",
+                &d.device_id,
+                &ip,
+                &d.username,
+            )
+            .await;
+            return Json(json!({ "password": d.recovery_password })).into_response();
+        }
+        _ => return err(StatusCode::BAD_REQUEST, "unknown action"),
+    };
+    match res {
+        Ok(()) => {
+            db::audit(
+                &app.db,
+                &s.username,
+                &format!("device_{action}"),
+                &d.device_id,
+                &ip,
+                &d.username,
+            )
+            .await;
+            tracing::info!(admin = %s.username, device = %d.device_id, user = %d.username, "device action: {action}");
+            Json(json!({"ok": true})).into_response()
+        }
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+fn db_size(dir: &std::path::Path, f: &str) -> u64 {
+    std::fs::metadata(dir.join(f)).map(|m| m.len()).unwrap_or(0)
+}
+
+async fn users(State(app): State<Arc<App>>) -> Response {
+    let rows = sqlx::query(
+        "SELECT d.username, COUNT(*), MAX(d.last_seen), SUM(d.requests), SUM(CASE WHEN d.blocked = 1 THEN 1 ELSE 0 END),
+                GROUP_CONCAT(DISTINCT COALESCE(NULLIF(d.friendly_name, ''), NULLIF(d.model, ''), d.device_type)),
+                (SELECT GROUP_CONCAT(DISTINCT o.username) FROM devices o
+                   WHERE o.device_id IN (SELECT device_id FROM devices WHERE username = d.username) AND o.username != d.username)
+         FROM devices d GROUP BY d.username ORDER BY MAX(d.last_seen) DESC",
+    )
+    .fetch_all(&app.db)
+    .await
+    .unwrap_or_default();
+    let s = app.settings();
+    let pings = app.metrics.pings();
+    let v: Vec<Value> = rows
+        .into_iter()
+        .map(|r| {
+            let u: String = r.get(0);
+            json!({
+                "username": u, "devices": r.get::<i64, _>(1), "last_seen": r.get::<i64, _>(2),
+                "requests": r.get::<i64, _>(3), "blocked_devices": r.get::<i64, _>(4),
+                "blocked": s.security.blocked_users.iter().any(|b| b.eq_ignore_ascii_case(&u)),
+                "pings": pings.iter().filter(|p| p.user == u).count(),
+                "policy": s.policy_for(&u).name,
+                "device_names": r.get::<Option<String>, _>(5).unwrap_or_default(),
+                "same_device": r.get::<Option<String>, _>(6).unwrap_or_default(),
+            })
+        })
+        .collect();
+    Json(v).into_response()
+}
+
+async fn get_settings(State(app): State<Arc<App>>) -> Response {
+    Json(json!({
+        "settings": app.settings().redacted(),
+        "revision": app.settings_rev.load(Ordering::SeqCst),
+        "timezones": chrono_tz::TZ_VARIANTS.iter().map(|t| t.name()).collect::<Vec<_>>(),
+    }))
+    .into_response()
+}
+
+async fn put_settings(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    axum::Extension(s): axum::Extension<AdminSession>,
+    Json(v): Json<Value>,
+) -> Response {
+    let cur = app.settings();
+    let new = match cur.merge_update(v) {
+        Ok(n) => n,
+        Err(e) => return err(StatusCode::BAD_REQUEST, &e),
+    };
+    // diff summary for the audit log
+    let old_v = cur.redacted();
+    let new_v = new.redacted();
+    let mut changed = Vec::new();
+    if let (Some(o), Some(n)) = (old_v.as_object(), new_v.as_object()) {
+        for (k, nv) in n {
+            if o.get(k) != Some(nv) {
+                changed.push(k.clone());
+            }
+        }
+    }
+    match app.update_settings(new).await {
+        Ok(rev) => {
+            db::audit(
+                &app.db,
+                &s.username,
+                "settings_saved",
+                &changed.join(","),
+                &peer_ip(&app, peer, &headers),
+                &format!("revision {rev}"),
+            )
+            .await;
+            tracing::info!(admin = %s.username, sections = %changed.join(","), "settings updated (revision {rev})");
+            Json(json!({"ok": true, "revision": rev})).into_response()
+        }
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct TestReq {
+    #[serde(default)]
+    login: String,
+    #[serde(default)]
+    password: String,
+    /// optional unsaved settings to test
+    settings: Option<Value>,
+}
+
+async fn test_backend(
+    State(app): State<Arc<App>>,
+    Path(what): Path<String>,
+    Json(req): Json<TestReq>,
+) -> Response {
+    let cur = app.settings();
+    let s = match req.settings {
+        Some(v) => match cur.merge_update(v) {
+            Ok(s) => Arc::new(s),
+            Err(e) => return err(StatusCode::BAD_REQUEST, &e),
+        },
+        None => cur,
+    };
+    let res = tokio::time::timeout(Duration::from_secs(30), async {
+        match what.as_str() {
+            "imap" => crate::backend::test_imap(&s, &req.login, &req.password).await,
+            "smtp" => crate::backend::smtp::test(&s.smtp, &req.login, &req.password).await,
+            "caldav" => {
+                crate::backend::test_dav(&s, DavKind::Calendar, &req.login, &req.password).await
+            }
+            "carddav" => {
+                crate::backend::test_dav(&s, DavKind::AddressBook, &req.login, &req.password).await
+            }
+            _ => Err(anyhow::anyhow!("unknown backend")),
+        }
+    })
+    .await;
+    match res {
+        Ok(Ok(msg)) => Json(json!({"ok": true, "message": msg})).into_response(),
+        Ok(Err(e)) => Json(json!({"ok": false, "message": format!("{e:#}")})).into_response(),
+        Err(_) => Json(json!({"ok": false, "message": "timeout"})).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct LogQ {
+    level: Option<String>,
+    q: Option<String>,
+    n: Option<usize>,
+}
+
+async fn logs(State(app): State<Arc<App>>, Query(q): Query<LogQ>) -> Response {
+    Json(app.logs.tail(
+        q.n.unwrap_or(500).min(5000),
+        q.level.as_deref(),
+        q.q.as_deref(),
+    ))
+    .into_response()
+}
+
+async fn audit(State(app): State<Arc<App>>) -> Response {
+    Json(db::audit_list(&app.db, 500).await.unwrap_or_default()).into_response()
+}
+
+async fn lockouts(State(app): State<Arc<App>>) -> Response {
+    Json(
+        app.auth
+            .lockouts()
+            .into_iter()
+            .map(|(k, t)| json!({"key": k, "until": t}))
+            .collect::<Vec<_>>(),
+    )
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct UnlockReq {
+    key: String,
+}
+
+async fn unlock(
+    State(app): State<Arc<App>>,
+    axum::Extension(s): axum::Extension<AdminSession>,
+    Json(r): Json<UnlockReq>,
+) -> Response {
+    app.auth.unlock(&r.key);
+    db::audit(&app.db, &s.username, "lockout_cleared", &r.key, "", "").await;
+    Json(json!({"ok": true})).into_response()
+}
+
+// ------------------------------------------------------------------ Prometheus
+
+async fn prometheus(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let token = app.settings().panel.prometheus_token.clone();
+    if token.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let ok = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|t| util::ct_eq(t.trim().as_bytes(), token.as_bytes()))
+        .unwrap_or(false);
+    if !ok {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let c = &app.metrics.c;
+    let mut out = String::new();
+    let mut m = |name: &str, kind: &str, help: &str, v: u64| {
+        out.push_str(&format!("# HELP activepush_{name} {help}\n# TYPE activepush_{name} {kind}\nactivepush_{name} {v}\n"));
+    };
+    m(
+        "requests_total",
+        "counter",
+        "ActiveSync requests",
+        c.requests.load(Ordering::Relaxed),
+    );
+    m(
+        "errors_total",
+        "counter",
+        "Failed requests",
+        c.errors.load(Ordering::Relaxed),
+    );
+    m(
+        "auth_failures_total",
+        "counter",
+        "Failed logins",
+        c.auth_failures.load(Ordering::Relaxed),
+    );
+    m(
+        "bytes_in_total",
+        "counter",
+        "Request bytes",
+        c.bytes_in.load(Ordering::Relaxed),
+    );
+    m(
+        "bytes_out_total",
+        "counter",
+        "Response bytes",
+        c.bytes_out.load(Ordering::Relaxed),
+    );
+    m(
+        "items_out_total",
+        "counter",
+        "Items sent to devices",
+        c.items_out.load(Ordering::Relaxed),
+    );
+    m(
+        "items_in_total",
+        "counter",
+        "Items received from devices",
+        c.items_in.load(Ordering::Relaxed),
+    );
+    m(
+        "mails_sent_total",
+        "counter",
+        "Messages submitted",
+        c.mails_sent.load(Ordering::Relaxed),
+    );
+    m(
+        "pings_active",
+        "gauge",
+        "Hanging Ping/Sync requests",
+        app.metrics.ping_count() as u64,
+    );
+    m(
+        "imap_pool_connections",
+        "gauge",
+        "Pooled IMAP connections",
+        app.pool.size() as u64,
+    );
+    m(
+        "uptime_seconds",
+        "gauge",
+        "Uptime",
+        app.started.elapsed().as_secs(),
+    );
+    m("resident_memory_bytes", "gauge", "RSS", rss_bytes());
+    out.push_str("# HELP activepush_command_total Requests per command\n# TYPE activepush_command_total counter\n");
+    for (k, v) in app.metrics.commands() {
+        out.push_str(&format!(
+            "activepush_command_total{{command=\"{}\"}} {}\n",
+            k.replace('"', ""),
+            v.count
+        ));
+    }
+    let mut r = Response::new(Body::from(out));
+    r.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4"),
+    );
+    r
+}
+
+// ------------------------------------------------------------------ CLI helpers
+
+pub async fn cli_setup_token(app: &App) -> anyhow::Result<String> {
+    if admin_count(app).await > 0 {
+        anyhow::bail!("an administrator already exists; use `admin reset-password` instead");
+    }
+    let token = util::random_token(32);
+    sqlx::query("INSERT OR REPLACE INTO setup_token (id, token_hash, expires_at) VALUES (1, ?, ?)")
+        .bind(sha256_hex(token.as_bytes()))
+        .bind(now() + 3600)
+        .execute(&app.db)
+        .await?;
+    Ok(token)
+}
+
+pub async fn cli_init(app: &App, username: &str, password: &str) -> anyhow::Result<()> {
+    if admin_count(app).await > 0 {
+        anyhow::bail!("an administrator already exists");
+    }
+    if !valid_admin_name(username) {
+        anyhow::bail!("invalid username (3-64 chars: A-Z a-z 0-9 _ . -)");
+    }
+    password_ok(password).map_err(|e| anyhow::anyhow!(e))?;
+    sqlx::query("INSERT INTO admins (username, password_hash, created_at, password_changed_at) VALUES (?, ?, ?, ?)")
+        .bind(username)
+        .bind(hash_password(password)?)
+        .bind(now())
+        .bind(now())
+        .execute(&app.db)
+        .await?;
+    db::audit(&app.db, username, "admin_created", "", "cli", "").await;
+    Ok(())
+}
+
+pub async fn cli_reset_password(
+    app: &App,
+    username: Option<&str>,
+    password: &str,
+) -> anyhow::Result<String> {
+    password_ok(password).map_err(|e| anyhow::anyhow!(e))?;
+    let user: String = match username {
+        Some(u) => u.to_string(),
+        None => sqlx::query_scalar("SELECT username FROM admins ORDER BY id LIMIT 1")
+            .fetch_optional(&app.db)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no administrator exists; use `admin init`"))?,
+    };
+    let r = sqlx::query(
+        "UPDATE admins SET password_hash = ?, password_changed_at = ? WHERE username = ?",
+    )
+    .bind(hash_password(password)?)
+    .bind(now())
+    .bind(&user)
+    .execute(&app.db)
+    .await?;
+    if r.rows_affected() == 0 {
+        anyhow::bail!("administrator {user} not found");
+    }
+    sqlx::query("DELETE FROM admin_sessions")
+        .execute(&app.db)
+        .await?;
+    db::audit(
+        &app.db,
+        &user,
+        "password_reset",
+        "",
+        "cli",
+        "all sessions revoked",
+    )
+    .await;
+    Ok(user)
+}
+
+pub async fn cli_logout_all(app: &App) -> anyhow::Result<u64> {
+    Ok(sqlx::query("DELETE FROM admin_sessions")
+        .execute(&app.db)
+        .await?
+        .rows_affected())
+}
+
+pub async fn cli_status(app: &App) -> anyhow::Result<String> {
+    let admins: Vec<(String, Option<i64>)> = sqlx::query("SELECT username, last_login FROM admins")
+        .fetch_all(&app.db)
+        .await?
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    let sessions: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM admin_sessions WHERE expires_at > ?")
+            .bind(now())
+            .fetch_one(&app.db)
+            .await?;
+    if admins.is_empty() {
+        return Ok("No administrator configured. Run `active-push admin setup-token` or `active-push admin init --username NAME`.".into());
+    }
+    let mut s = String::new();
+    for (u, l) in admins {
+        s.push_str(&format!(
+            "admin {u}, last login {}\n",
+            l.map(util::format_ts).unwrap_or_else(|| "never".into())
+        ));
+    }
+    s.push_str(&format!("active sessions: {sessions}"));
+    Ok(s)
+}
