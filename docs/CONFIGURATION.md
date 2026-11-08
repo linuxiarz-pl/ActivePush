@@ -71,3 +71,6 @@ Devices send the zone as a 172-byte Windows `TIME_ZONE_INFORMATION` structure. A
 zone, preferring `general.default_timezone` (comparing this year's DST rules). Recurring events are stored in
 CalDAV with `TZID` and a generated `VTIMEZONE`; single events in UTC (unless the original used `TZID`, in which
 case the format is kept).
+
+`autodiscover.domains` - e-mail domains Autodiscover is published for (used by the panel diagnostics; when
+non-empty, requests for addresses of other domains are refused).

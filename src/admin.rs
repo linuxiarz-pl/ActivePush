@@ -219,6 +219,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/users", get(users))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/test/{what}", post(test_backend))
+        .route("/api/autodiscover/check", post(autodiscover_check))
         .route("/api/logs", get(logs))
         .route("/api/audit", get(audit))
         .route("/api/lockouts", get(lockouts))
@@ -994,6 +995,27 @@ async fn test_backend(
         Ok(Ok(msg)) => Json(json!({"ok": true, "message": msg})).into_response(),
         Ok(Err(e)) => Json(json!({"ok": false, "message": format!("{e:#}")})).into_response(),
         Err(_) => Json(json!({"ok": false, "message": "timeout"})).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AdCheckReq {
+    domain: String,
+}
+
+/// DNS + endpoint diagnostics for one of the configured Autodiscover domains.
+async fn autodiscover_check(State(app): State<Arc<App>>, Json(req): Json<AdCheckReq>) -> Response {
+    let s = app.settings();
+    let d = crate::autodiag::normalize_domain(&req.domain);
+    if !s.autodiscover.serves(&d) {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "domain is not in the saved Autodiscover domain list - save the settings first",
+        );
+    }
+    match tokio::time::timeout(Duration::from_secs(60), crate::autodiag::diagnose(&s, &d)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(_) => err(StatusCode::GATEWAY_TIMEOUT, "diagnostics timed out"),
     }
 }
 

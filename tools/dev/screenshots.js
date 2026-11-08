@@ -46,6 +46,15 @@ const path = require('path');
     await page.waitForTimeout(wait);
     await shot(id === 'users' ? 'mailboxes' : id, full);
   }
+  // Autodiscover: run the diagnostics for the first configured domain
+  await page.goto(`${base}/#autodiscover`);
+  await page.waitForTimeout(1500);
+  if (await page.isEnabled('#diag-all')) {
+    await page.click('#diag-all');
+    await page.waitForSelector('#diag-out table', { timeout: 60000 });
+    await page.waitForTimeout(500);
+    await shot('autodiscover', true);
+  }
   await page.goto(`${base}/#devices`);
   await page.waitForTimeout(2000);
   const chips = await page.$$('.chip[data-pid]');

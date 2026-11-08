@@ -361,3 +361,10 @@ select.quiet { background: var(--panel); color: var(--text); }
 .chip:hover { border-color: var(--accent); }
 .chip .signal { margin: 0; width: 6px; height: 6px; }
 td.wrap { white-space: normal; max-width: 420px; }
+
+.pill.warn { border-color: color-mix(in srgb, var(--accent) 55%, transparent); color: var(--accent); }
+.diag-bar { display: flex; align-items: center; gap: 12px; margin-top: 14px; flex-wrap: wrap; }
+#diag-out { margin-top: 10px; }
+.sub-h { margin: 16px 0 6px; font-size: 13px; }
+pre.code { margin: 0 0 8px; padding: 9px 11px; background: var(--code-bg); border: 1px solid var(--line); border-radius: var(--r-control); font: 11px/1.55 var(--mono); overflow-x: auto; white-space: pre; user-select: all; }
+td.mono-cell { font-family: var(--mono); font-size: 11px; }

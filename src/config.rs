@@ -454,6 +454,53 @@ pub struct Autodiscover {
     pub server_url: String,
     /// Validate credentials against IMAP before answering (recommended).
     pub require_auth: bool,
+    /// E-mail domains Autodiscover is published for, optionally `domain https://host/Microsoft-Server-ActiveSync`. Used by the DNS/endpoint diagnostics in the
+    /// panel; when non-empty, requests for addresses of other domains are refused.
+    pub domains: Vec<String>,
+}
+
+impl Autodiscover {
+    /// A list entry is `domain` or `domain <ActiveSync URL>` (whitespace or `=` separated).
+    pub fn split_entry(e: &str) -> (String, Option<String>) {
+        let e = e.trim();
+        match e.split_once(|c: char| c.is_whitespace() || c == '=') {
+            Some((d, u)) => {
+                let u = u
+                    .trim_start_matches(|c: char| c.is_whitespace() || c == '=')
+                    .trim();
+                (
+                    crate::autodiag::normalize_domain(d),
+                    (!u.is_empty()).then(|| u.to_string()),
+                )
+            }
+            None => (crate::autodiag::normalize_domain(e), None),
+        }
+    }
+
+    /// Served domains without their optional URLs.
+    pub fn domain_names(&self) -> Vec<String> {
+        self.domains
+            .iter()
+            .map(|e| Self::split_entry(e).0)
+            .filter(|d| !d.is_empty())
+            .collect()
+    }
+
+    pub fn serves(&self, domain: &str) -> bool {
+        let d = crate::autodiag::normalize_domain(domain);
+        self.domain_names().contains(&d)
+    }
+
+    /// ActiveSync URL for a domain: its own override, else the global setting (empty = derive from Host).
+    pub fn url_for(&self, domain: &str) -> String {
+        let d = crate::autodiag::normalize_domain(domain);
+        self.domains
+            .iter()
+            .map(|e| Self::split_entry(e))
+            .find(|(n, _)| *n == d)
+            .and_then(|(_, u)| u)
+            .unwrap_or_else(|| self.server_url.trim().to_string())
+    }
 }
 
 impl Default for Autodiscover {
@@ -462,6 +509,7 @@ impl Default for Autodiscover {
             enabled: true,
             server_url: String::new(),
             require_auth: true,
+            domains: vec![],
         }
     }
 }
@@ -566,6 +614,25 @@ pub const SECRET_FIELDS: &[&str] = &["/smtp/password", "/panel/prometheus_token"
 
 impl Settings {
     pub fn validate(&self) -> Result<(), String> {
+        if self.autodiscover.domains.len() > 50 {
+            return Err("at most 50 Autodiscover domains".into());
+        }
+        for e in &self.autodiscover.domains {
+            let (d, url) = Autodiscover::split_entry(e);
+            if !crate::autodiag::valid_domain(&d) {
+                return Err(format!("invalid Autodiscover domain: {e}"));
+            }
+            if let Some(u) = url {
+                let ok = url::Url::parse(&u)
+                    .map(|p| p.scheme() == "https" && p.host_str().is_some())
+                    .unwrap_or(false);
+                if !ok {
+                    return Err(format!(
+                        "invalid ActiveSync URL for {d} (needs https://...): {u}"
+                    ));
+                }
+            }
+        }
         if self.imap.host.trim().is_empty() {
             return Err("IMAP host is required".into());
         }
@@ -733,6 +800,38 @@ pub fn expand_user_template(tpl: &str, login: &str, default_domain: &str) -> Str
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn autodiscover_domain_entries() {
+        let mut a = Autodiscover {
+            server_url: "https://mail.a.pl/Microsoft-Server-ActiveSync".into(),
+            domains: vec![
+                "A.pl".into(),
+                "b.pl https://mail.b.pl/Microsoft-Server-ActiveSync".into(),
+                "c.pl=https://x.c.pl/Microsoft-Server-ActiveSync".into(),
+            ],
+            ..Default::default()
+        };
+        assert!(a.serves("a.PL") && a.serves("b.pl") && a.serves("c.pl") && !a.serves("d.pl"));
+        assert_eq!(
+            a.url_for("a.pl"),
+            "https://mail.a.pl/Microsoft-Server-ActiveSync"
+        );
+        assert_eq!(
+            a.url_for("b.pl"),
+            "https://mail.b.pl/Microsoft-Server-ActiveSync"
+        );
+        assert_eq!(
+            a.url_for("c.pl"),
+            "https://x.c.pl/Microsoft-Server-ActiveSync"
+        );
+        a.domains.push("e.pl http://insecure/x".into());
+        let s = Settings {
+            autodiscover: a,
+            ..Default::default()
+        };
+        assert!(s.validate().is_err());
+    }
+
     use super::*;
 
     #[test]
