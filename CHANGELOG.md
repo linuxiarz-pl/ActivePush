@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.1.8 - 2026-11-08
+
+- Port 8081 landing page reduced to the flat application logo centred on the page (no gradients, shadows, text
+  or status indicator).
+
+## 0.1.7 - 2026-11-08
+
+- Port 8081: `/` serves a small landing page with the application logo (self-contained, no scripts, CSP pinned by
+  hash, light and dark theme) instead of plain text; `/favicon.svg` added. `/healthz` and every other path unchanged.
+
+## 0.1.6 - 2026-11-08
+
+- Autodiscover: the panel page lists the last 30 requests as received (headers without credentials, login as typed,
+  request and response bodies) to debug phones that still ask for the server. A 200 response carrying an
+  Autodiscover error (e.g. unsupported schema) is labelled "invalid request" in Live instead of "ok".
+
+## 0.1.5 - 2026-11-08
+
+- Autodiscover: iOS sends the same password twice, with `user@domain` and with the bare `user`; IMAP servers that
+  only know the full address refused the second attempt and the phone treated the whole Autodiscover as failed
+  (manual "Server" field). When the bare name is the local part of the requested address, the full address is now
+  tried first, then the name as given.
+
 ## 0.1.4 - 2026-11-07
 
 - Autodiscover: several domains, each optionally with its own ActiveSync URL - one line per domain, e.g.

@@ -220,6 +220,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/test/{what}", post(test_backend))
         .route("/api/autodiscover/check", post(autodiscover_check))
+        .route("/api/autodiscover/trace", get(autodiscover_trace))
         .route("/api/logs", get(logs))
         .route("/api/audit", get(audit))
         .route("/api/lockouts", get(lockouts))
@@ -1001,6 +1002,11 @@ async fn test_backend(
 #[derive(Deserialize)]
 struct AdCheckReq {
     domain: String,
+}
+
+/// Last Autodiscover requests as received (headers without credentials, bodies).
+async fn autodiscover_trace(State(app): State<Arc<App>>) -> Response {
+    Json(app.ad_trace_list()).into_response()
 }
 
 /// DNS + endpoint diagnostics for one of the configured Autodiscover domains.

@@ -368,3 +368,6 @@ td.wrap { white-space: normal; max-width: 420px; }
 .sub-h { margin: 16px 0 6px; font-size: 13px; }
 pre.code { margin: 0 0 8px; padding: 9px 11px; background: var(--code-bg); border: 1px solid var(--line); border-radius: var(--r-control); font: 11px/1.55 var(--mono); overflow-x: auto; white-space: pre; user-select: all; }
 td.mono-cell { font-family: var(--mono); font-size: 11px; }
+details.trace { border-top: 1px solid var(--line); padding: 6px 0; }
+details.trace summary { cursor: pointer; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+details.trace pre.code { max-height: 260px; overflow: auto; margin: 6px 0; }
