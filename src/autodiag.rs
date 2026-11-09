@@ -8,7 +8,11 @@ use serde_json::{json, Value};
 use crate::config::Settings;
 use crate::dnscheck::{self, Answer};
 
-const MOBILESYNC_REQ: &str = r#"<?xml version="1.0" encoding="utf-8"?><Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/mobilesync/requestschema/2006"><Request><EMailAddress>diagnostics@invalid</EMailAddress><AcceptableResponseSchema>http://schemas.microsoft.com/exchange/autodiscover/mobilesync/responseschema/2006</AcceptableResponseSchema></Request></Autodiscover>"#;
+fn mobilesync_req(domain: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/mobilesync/requestschema/2006"><Request><EMailAddress>diagnostics@{domain}</EMailAddress><AcceptableResponseSchema>http://schemas.microsoft.com/exchange/autodiscover/mobilesync/responseschema/2006</AcceptableResponseSchema></Request></Autodiscover>"#
+    )
+}
 
 /// Hostname syntax only (no IP literals, no ports, no paths).
 pub fn valid_domain(d: &str) -> bool {
@@ -141,43 +145,87 @@ struct Probe {
     www_auth: String,
     by_us: bool,
     eas: bool,
+    ad_ok: bool,
+    ad_error: String,
 }
 
-async fn send(url: &str, options: bool, insecure: bool) -> Result<Probe, reqwest::Error> {
+fn inspect_autodiscover_body(body: &str) -> (bool, String) {
+    let Ok(x) = crate::xmltree::parse(body.as_bytes()) else {
+        return (false, String::new());
+    };
+    let code = x.text_of("ErrorCode").unwrap_or_default();
+    let message = x.text_of("Message").unwrap_or_default();
+    let error = if code.is_empty() {
+        String::new()
+    } else if message.is_empty() {
+        code
+    } else {
+        format!("{code} {message}")
+    };
+    let ok = x.text_of("Type").as_deref() == Some("MobileSync")
+        && x.text_of("Url")
+            .map(|u| !u.trim().is_empty())
+            .unwrap_or(false);
+    (ok, error)
+}
+
+async fn send(
+    url: &str,
+    options: bool,
+    insecure: bool,
+    domain: &str,
+) -> Result<Probe, reqwest::Error> {
     let c = client(insecure);
     let rb = if options {
         c.request(reqwest::Method::OPTIONS, url)
     } else {
         c.post(url)
             .header("Content-Type", "text/xml")
-            .body(MOBILESYNC_REQ)
+            .body(mobilesync_req(domain))
     };
     let r = rb.send().await?;
-    let h = |n: &str| {
-        r.headers()
-            .get(n)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(200)
-            .collect::<String>()
+    let (status, location, www_auth, by_us, eas) = {
+        let h = |n: &str| {
+            r.headers()
+                .get(n)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(200)
+                .collect::<String>()
+        };
+        (
+            r.status().as_u16(),
+            h("location"),
+            h("www-authenticate"),
+            r.headers().contains_key("x-activepush"),
+            r.headers().contains_key("ms-server-activesync")
+                || r.headers().contains_key("ms-asprotocolversions"),
+        )
+    };
+    let (ad_ok, ad_error) = if options {
+        (false, String::new())
+    } else {
+        let body = r.text().await?;
+        inspect_autodiscover_body(&body)
     };
     Ok(Probe {
-        status: r.status().as_u16(),
-        location: h("location"),
-        www_auth: h("www-authenticate"),
-        by_us: r.headers().contains_key("x-activepush"),
-        eas: r.headers().contains_key("ms-server-activesync")
-            || r.headers().contains_key("ms-asprotocolversions"),
+        status,
+        location,
+        www_auth,
+        by_us,
+        eas,
+        ad_ok,
+        ad_error,
     })
 }
 
 /// Probe one URL; `options` = ActiveSync endpoint (OPTIONS) instead of Autodiscover (POST).
-async fn probe(url: &str, options: bool, out: &mut Vec<Check>) -> bool {
-    let (p, tls_note) = match send(url, options, false).await {
+async fn probe(url: &str, options: bool, domain: &str, out: &mut Vec<Check>) -> bool {
+    let (p, tls_note) = match send(url, options, false, domain).await {
         Ok(p) => (p, None),
-        Err(e) => match send(url, options, true).await {
+        Err(e) => match send(url, options, true, domain).await {
             Ok(p) => (p, Some(format!("{e}"))),
             Err(e2) => {
                 out.push(ck("fail", url, format!("cannot connect: {e2}")));
@@ -209,11 +257,26 @@ async fn probe(url: &str, options: bool, out: &mut Vec<Check>) -> bool {
                 }
             }
             401 => ("warn", format!("HTTP 401 with unexpected challenge \"{}\"", p.www_auth)),
-            200 if p.by_us => {
+            200 if !p.ad_error.is_empty() => (
+                "fail",
+                format!("HTTP 200 - Autodiscover error {}", p.ad_error),
+            ),
+            200 if p.ad_ok && p.by_us => {
                 good = true;
-                ("ok", "HTTP 200, answered by ActivePush".into())
+                ("ok", "HTTP 200, valid MobileSync response from ActivePush".into())
             }
-            200 => ("warn", "HTTP 200 but not recognised as ActivePush (another application, or ActivePush older than 0.1.3)".into()),
+            200 if p.ad_ok => {
+                good = true;
+                (
+                    "warn",
+                    "HTTP 200 with a valid MobileSync response, but not recognised as ActivePush".into(),
+                )
+            }
+            200 if p.by_us => (
+                "fail",
+                "HTTP 200 from ActivePush, but the body is not a valid MobileSync response".into(),
+            ),
+            200 => ("warn", "HTTP 200 but not recognised as a valid MobileSync response".into()),
             301 | 302 | 303 | 307 | 308 => (
                 "fail",
                 format!(
@@ -340,7 +403,7 @@ pub async fn diagnose(s: &Settings, domain: &str) -> Value {
     }
     for (u, counts) in &candidates {
         let before = checks.len();
-        let ok = probe(u, false, &mut checks).await;
+        let ok = probe(u, false, d, &mut checks).await;
         if !counts {
             // informational: not a name iOS derives from the e-mail domain
             if let Some(c) = checks.get_mut(before) {
@@ -357,7 +420,7 @@ pub async fn diagnose(s: &Settings, domain: &str) -> Value {
     // ActiveSync endpoint itself
     if let Some(h) = &mail_host {
         if server_url.starts_with("https://") {
-            probe(&server_url, true, &mut checks).await;
+            probe(&server_url, true, d, &mut checks).await;
             let _ = h;
         }
     }
@@ -410,6 +473,26 @@ pub async fn diagnose(s: &Settings, domain: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_request_uses_checked_domain() {
+        let req = mobilesync_req("linuxiarz.pl");
+        assert!(req.contains("<EMailAddress>diagnostics@linuxiarz.pl</EMailAddress>"));
+        assert!(!req.contains("diagnostics@invalid"));
+    }
+
+    #[test]
+    fn diagnostic_response_detection() {
+        let ok = r#"<?xml version="1.0"?><Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006"><Response xmlns="http://schemas.microsoft.com/exchange/autodiscover/mobilesync/responseschema/2006"><Action><Settings><Server><Type>MobileSync</Type><Url>https://mail.example/Microsoft-Server-ActiveSync</Url></Server></Settings></Action></Response></Autodiscover>"#;
+        let (valid, error) = inspect_autodiscover_body(ok);
+        assert!(valid);
+        assert!(error.is_empty());
+
+        let err = r#"<?xml version="1.0"?><Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006"><Response><Error><ErrorCode>600</ErrorCode><Message>Invalid Request</Message></Error></Response></Autodiscover>"#;
+        let (valid, error) = inspect_autodiscover_body(err);
+        assert!(!valid);
+        assert_eq!(error, "600 Invalid Request");
+    }
 
     #[test]
     fn domain_validation() {

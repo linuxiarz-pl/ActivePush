@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.12 - 2026-11-09
+
+- Autodiscover diagnostics now use an address in the tested domain instead of `diagnostics@invalid`, avoiding false `ErrorCode 600` responses when domain restrictions are enabled.
+- Autodiscover diagnostics no longer treat HTTP 200 responses containing an Autodiscover `<ErrorCode>` as successful.
+
 ## 0.1.11 - 2026-11-09
 
 - Protocol/state correctness: Provision phase 2 now requires the temporary key actually issued in phase 1; account-only
