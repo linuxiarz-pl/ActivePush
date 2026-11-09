@@ -80,6 +80,24 @@
     $$('[data-w]', root).forEach((el) => { el.style.width = `${Math.max(0, Math.min(100, Number(el.dataset.w)))}%`; });
   }
 
+  // Periodic data refreshes must not reset a mobile user's document or
+  // horizontal table scroll position. Avoid touching identical DOM entirely.
+  function stableHtml(el, html) {
+    if (!el || el._apHtml === html) return false;
+    const pageX = window.scrollX, pageY = window.scrollY;
+    const scrollLeft = el.scrollLeft, scrollTop = el.scrollTop;
+    el._apHtml = html;
+    el.innerHTML = html;
+    el.scrollLeft = scrollLeft;
+    el.scrollTop = scrollTop;
+    const restore = () => {
+      if (Math.abs(window.scrollY - pageY) > 1 || Math.abs(window.scrollX - pageX) > 1) window.scrollTo(pageX, pageY);
+    };
+    restore();
+    requestAnimationFrame(restore);
+    return true;
+  }
+
   // ------------------------------------------------------------------ charts (SVG)
   const NS = 'http://www.w3.org/2000/svg';
   function niceMax(v) {
@@ -126,17 +144,20 @@
     el.innerHTML = `<div class="chart-wrap">${svg}<div class="chart-tip" hidden></div></div>
       <div class="legend">${series.map((s) => `<span><i class="sw ${s.cls}"></i>${esc(s.name)}</span>`).join('')}</div>`;
     const wrap = $('.chart-wrap', el), tip = $('.chart-tip', el), cur = $('#cur', el), svgEl = $('svg', el);
-    wrap.addEventListener('mousemove', (e) => {
+    const showTip = (clientX) => {
       const rect = svgEl.getBoundingClientRect();
-      const px = ((e.clientX - rect.left) / rect.width) * W;
+      if (!rect.width) return;
+      const px = ((clientX - rect.left) / rect.width) * W;
       const i = Math.max(0, Math.min(n - 1, bars ? Math.floor((px - L) / slot) : Math.round(((px - L) / (W - L - R)) * (n - 1))));
       cur.setAttribute('x1', x(i)); cur.setAttribute('x2', x(i)); cur.setAttribute('visibility', 'visible');
       tip.innerHTML = `<b>${esc(labels[i])}</b><br>${series.map((s) => `${esc(s.name)}: ${esc(fmt(s.values[i]))}`).join('<br>')}`;
       tip.hidden = false;
-      const left = Math.min(e.clientX - rect.left + 12, rect.width - tip.offsetWidth - 4);
+      const left = Math.min(clientX - rect.left + 12, rect.width - tip.offsetWidth - 4);
       tip.style.left = `${Math.max(0, left)}px`;
       tip.style.top = '6px';
-    });
+    };
+    wrap.addEventListener('mousemove', (e) => showTip(e.clientX));
+    wrap.addEventListener('click', (e) => showTip(e.clientX));
     wrap.addEventListener('mouseleave', () => { tip.hidden = true; cur.setAttribute('visibility', 'hidden'); });
   }
 
@@ -216,7 +237,8 @@
     $$('#nav .nav').forEach((b) => b.addEventListener('click', () => { location.hash = b.dataset.page; $('#nav').classList.remove('open'); }));
   }
 
-  function go() {
+  function go({ preserveScroll = false } = {}) {
+    const pageX = window.scrollX, pageY = window.scrollY;
     const id = (location.hash || '#overview').slice(1).split('/')[0];
     S.page = PAGES[id] ? id : 'overview';
     clearTimers();
@@ -225,7 +247,12 @@
     $('#page-label').textContent = navLabel(S.page);
     const v = $('#view');
     v.innerHTML = '';
-    PAGES[S.page](v).catch((e) => { v.innerHTML = `<div class="notice">${esc(e.message)}</div>`; });
+    PAGES[S.page](v).then(() => {
+      if (!preserveScroll) return;
+      const restore = () => window.scrollTo(pageX, pageY);
+      restore();
+      requestAnimationFrame(restore);
+    }).catch((e) => { v.innerHTML = `<div class="notice">${esc(e.message)}</div>`; });
   }
 
   function head(eyebrow, title, desc, actions = '') {
@@ -254,6 +281,8 @@
     rangeSel.addEventListener('change', () => { store.set('ap.range', rangeSel.value); refresh(); });
     async function refresh() {
       const [o, ts] = await Promise.all([api('GET', '/api/overview'), api('GET', `/api/timeseries?minutes=${rangeSel.value}`)]);
+      const pageX = window.scrollX;
+      const pageY = window.scrollY;
       const lab = ts.map((b) => new Date(b.t * 1000).toLocaleTimeString(LANG === 'pl' ? 'pl-PL' : 'en-GB', { hour: '2-digit', minute: '2-digit' }));
       const last = ts.slice(-15);
       const rpm = last.length ? Math.round(last.reduce((a, b) => a + b.requests, 0) / last.length * 10) / 10 : 0;
@@ -302,6 +331,14 @@
         ['Autodiscover', fmtNum(o.autodiscover)],
       ].map(([k, val]) => `<dt>${esc(k)}</dt><dd>${esc(val)}</dd>`).join('');
       $('#push-count').textContent = `PUSH ${o.pings}`;
+
+      // Repainting charts/cards changes their measured height in Safari and
+      // may otherwise pull a scrolled page back toward the top.
+      const restorePageScroll = () => {
+        if (Math.abs(window.scrollY - pageY) > 1 || Math.abs(window.scrollX - pageX) > 1) window.scrollTo(pageX, pageY);
+      };
+      restorePageScroll();
+      requestAnimationFrame(restorePageScroll);
     }
     async function hourly() {
       const h = await api('GET', '/api/stats/hourly?hours=168');
@@ -350,14 +387,16 @@
     });
     every(2000, async () => {
       const d = await api('GET', '/api/live').catch(() => null);
-      if (!d) return;
-      $('#ping-n').textContent = d.pings.length;
-      $('#act-n').textContent = d.active.length;
-      $('#pings').innerHTML = d.pings.length ? `<table><thead><tr><th>${T('Użytkownik', 'User')}</th><th>${T('Urządzenie', 'Device')}</th><th>${T('Typ', 'Kind')}</th><th class="num">${T('Foldery', 'Folders')}</th><th>${T('Heartbeat', 'Heartbeat')}</th></tr></thead><tbody>${d.pings.sort((a, b) => a.started - b.started).map((p) => {
+      if (!d || !v.isConnected) return;
+      $('#ping-n', v).textContent = d.pings.length;
+      $('#act-n', v).textContent = d.active.length;
+      const pingsHtml = d.pings.length ? `<table><thead><tr><th>${T('Użytkownik', 'User')}</th><th>${T('Urządzenie', 'Device')}</th><th>${T('Typ', 'Kind')}</th><th class="num">${T('Foldery', 'Folders')}</th><th>${T('Heartbeat', 'Heartbeat')}</th></tr></thead><tbody>${d.pings.sort((a, b) => a.started - b.started).map((p) => {
         const el = d.now - p.started, pct = Math.min(100, (el / Math.max(1, p.lifetime)) * 100);
         return `<tr><td>${esc(p.user)}</td><td title="${esc(p.device_id)}">${esc(p.device_type)}<span class="sub">${esc(p.device_id)}</span></td><td>${esc(p.kind)}</td><td class="num">${p.folders}</td><td>${fmtDur(el)} / ${fmtDur(p.lifetime)}<div class="countdown"><div data-w="${pct}"></div></div></td></tr>`;
       }).join('')}</tbody></table>` : `<div class="empty">${T('Brak połączeń push', 'No push connections')}</div>`;
-      $('#active').innerHTML = d.active.length ? `<table><thead><tr><th>${T('Komenda', 'Command')}</th><th>${T('Użytkownik', 'User')}</th><th>${T('Urządzenie', 'Device')}</th><th>IP</th><th class="num">${T('Czas', 'Time')}</th></tr></thead><tbody>${d.active.map((a) => `<tr><td>${esc(a.command)}</td><td>${esc(a.user)}</td><td>${esc(a.device_type)}<span class="sub">AS ${esc(a.version)}</span></td><td>${esc(a.ip)}</td><td class="num">${fmtDur(d.now - a.started)}</td></tr>`).join('')}</tbody></table>` : `<div class="empty">${T('Brak', 'None')}</div>`;
+      const activeHtml = d.active.length ? `<table><thead><tr><th>${T('Komenda', 'Command')}</th><th>${T('Użytkownik', 'User')}</th><th>${T('Urządzenie', 'Device')}</th><th>IP</th><th class="num">${T('Czas', 'Time')}</th></tr></thead><tbody>${d.active.map((a) => `<tr><td>${esc(a.command)}</td><td>${esc(a.user)}</td><td>${esc(a.device_type)}<span class="sub">AS ${esc(a.version)}</span></td><td>${esc(a.ip)}</td><td class="num">${fmtDur(d.now - a.started)}</td></tr>`).join('')}</tbody></table>` : `<div class="empty">${T('Brak', 'None')}</div>`;
+      stableHtml($('#pings', v), pingsHtml);
+      stableHtml($('#active', v), activeHtml);
       applyWidths(v);
     });
   };
@@ -402,7 +441,7 @@
         .sort((a, b2) => b2[0].last_seen - a[0].last_seen);
       const physical = new Set(S.devices.map((d) => d.device_id)).size;
       $('#dev-n').textContent = T(`${rows.length} / ${physical} urządzeń · ${list.length} partnerstw`, `${rows.length} / ${physical} devices · ${list.length} partnerships`);
-      $('#dev-table').innerHTML = rows.length ? `<table><thead><tr><th>${T('Urządzenie', 'Device')}</th><th>${T('Skrzynki', 'Mailboxes')}</th><th>OS</th><th>AS</th><th>${T('Ostatnio', 'Last seen')}</th><th>IP</th><th class="num">${T('Żądania', 'Requests')}</th><th>${T('Stan', 'State')}</th></tr></thead><tbody>${rows.map((g) => {
+      const devHtml = rows.length ? `<table><thead><tr><th>${T('Urządzenie', 'Device')}</th><th>${T('Skrzynki', 'Mailboxes')}</th><th>OS</th><th>AS</th><th>${T('Ostatnio', 'Last seen')}</th><th>IP</th><th class="num">${T('Żądania', 'Requests')}</th><th>${T('Stan', 'State')}</th></tr></thead><tbody>${rows.map((g) => {
         const d = g[0];
         const merged = { ...d, pinging: g.some((x) => x.pinging), blocked: g.some((x) => x.blocked), approved: g.every((x) => x.approved), wipe_status: Math.max(...g.map((x) => x.wipe_status)) };
         return `<tr class="clickable" data-id="${d.id}">
@@ -411,8 +450,10 @@
         <td>${esc(d.os || '-')}</td><td>${esc(d.as_version || '-')}</td><td title="${esc(fmtTs(d.last_seen))}">${esc(ago(d.last_seen))}<span class="sub">${esc(d.last_command)}</span></td>
         <td>${esc(d.last_ip)}</td><td class="num">${fmtNum(g.reduce((a, x) => a + x.requests, 0))}</td><td>${deviceState(merged)}</td></tr>`;
       }).join('')}</tbody></table>` : `<div class="empty">${T('Brak urządzeń', 'No devices')}</div>`;
-      $$('.chip[data-pid]', v).forEach((c) => c.addEventListener('click', (e) => { e.stopPropagation(); deviceDialog(Number(c.dataset.pid), load); }));
-      $$('tr.clickable', v).forEach((tr) => tr.addEventListener('click', () => deviceDialog(Number(tr.dataset.id), load)));
+      if (stableHtml($('#dev-table'), devHtml)) {
+        $$('.chip[data-pid]', v).forEach((c) => c.addEventListener('click', (e) => { e.stopPropagation(); deviceDialog(Number(c.dataset.pid), load); }));
+        $$('tr.clickable', v).forEach((tr) => tr.addEventListener('click', () => deviceDialog(Number(tr.dataset.id), load)));
+      }
     };
     async function load() {
       S.devices = await api('GET', '/api/devices');
@@ -481,29 +522,33 @@
     const draw = () => {
       const s = $('#u-q', v).value.trim().toLowerCase();
       const list = users.filter((u) => !s || u.username.includes(s));
-      $('#u-table').innerHTML = list.length ? `<table><thead><tr><th>${T('Skrzynka', 'Mailbox')}</th><th>${T('Urządzenia', 'Devices')}</th><th>${T('Na tym samym urządzeniu', 'Same device as')}</th><th class="num">PUSH</th><th class="num">${T('Żądania', 'Requests')}</th><th>${T('Ostatnio', 'Last seen')}</th><th>${T('Polityka', 'Policy')}</th><th>${T('Stan', 'State')}</th><th></th></tr></thead><tbody>${list.map((u) => `<tr><td>${esc(u.username)}</td>
+      const usersHtml = list.length ? `<table><thead><tr><th>${T('Skrzynka', 'Mailbox')}</th><th>${T('Urządzenia', 'Devices')}</th><th>${T('Na tym samym urządzeniu', 'Same device as')}</th><th class="num">PUSH</th><th class="num">${T('Żądania', 'Requests')}</th><th>${T('Ostatnio', 'Last seen')}</th><th>${T('Polityka', 'Policy')}</th><th>${T('Stan', 'State')}</th><th></th></tr></thead><tbody>${list.map((u) => `<tr><td>${esc(u.username)}</td>
         <td class="wrap">${esc((u.device_names || '-').split(',').join(', '))}<span class="sub">${u.devices} ${T('partnerstw', 'partnership(s)')}</span></td>
         <td class="wrap">${u.same_device ? u.same_device.split(',').map((x) => `<span class="chip">${esc(x)}</span>`).join('') : '<span class="fine">-</span>'}</td>
         <td class="num">${u.pings}</td><td class="num">${fmtNum(u.requests)}</td><td>${esc(ago(u.last_seen))}</td><td>${esc(u.policy)}</td><td>${u.blocked ? `<span class="pill bad">${T('ZABLOKOWANA', 'BLOCKED')}</span>` : '<span class="pill ok">OK</span>'}</td>
         <td><button class="${u.blocked ? 'outline' : 'danger'}" data-u="${esc(u.username)}" data-b="${u.blocked ? 0 : 1}">${u.blocked ? T('Odblokuj', 'Unblock') : T('Zablokuj', 'Block')}</button> <button class="quiet" data-dev="${esc(u.username)}">${T('Urządzenia', 'Devices')}</button></td></tr>`).join('')}</tbody></table>` : `<div class="empty">${T('Brak skrzynek', 'No mailboxes')}</div>`;
-      $$('[data-u]', v).forEach((b) => b.addEventListener('click', async () => {
-        const name = b.dataset.u, block = b.dataset.b === '1';
-        if (block && !(await confirmBox(T('Zablokować skrzynkę?', 'Block mailbox?'), name, true))) return;
-        const s2 = await loadSettings();
-        const set = new Set(s2.security.blocked_users.map((x) => x.toLowerCase()));
-        if (block) set.add(name.toLowerCase()); else set.delete(name.toLowerCase());
-        s2.security.blocked_users = Array.from(set);
-        await saveSettings(s2);
-        load();
-      }));
-      $$('[data-dev]', v).forEach((b) => b.addEventListener('click', () => { store.set('ap.devq', b.dataset.dev); location.hash = 'devices'; }));
+      if (stableHtml($('#u-table'), usersHtml)) {
+        $$('[data-u]', v).forEach((b) => b.addEventListener('click', async () => {
+          const name = b.dataset.u, block = b.dataset.b === '1';
+          if (block && !(await confirmBox(T('Zablokować skrzynkę?', 'Block mailbox?'), name, true))) return;
+          const s2 = await loadSettings();
+          const set = new Set(s2.security.blocked_users.map((x) => x.toLowerCase()));
+          if (block) set.add(name.toLowerCase()); else set.delete(name.toLowerCase());
+          s2.security.blocked_users = Array.from(set);
+          await saveSettings(s2);
+          load();
+        }));
+        $$('[data-dev]', v).forEach((b) => b.addEventListener('click', () => { store.set('ap.devq', b.dataset.dev); location.hash = 'devices'; }));
+      }
     };
     async function load() {
       users = await api('GET', '/api/users');
       draw();
       const locks = await api('GET', '/api/lockouts');
-      $('#locks').innerHTML = locks.length ? `<table><thead><tr><th>${T('Klucz', 'Key')}</th><th>${T('Do', 'Until')}</th><th></th></tr></thead><tbody>${locks.map((l) => `<tr><td>${esc(l.key)}</td><td>${esc(fmtTs(l.until))}</td><td><button class="outline" data-unlock="${esc(l.key)}">${T('Odblokuj', 'Unlock')}</button></td></tr>`).join('')}</tbody></table>` : `<div class="empty">${T('Brak blokad', 'No lockouts')}</div>`;
-      $$('[data-unlock]', v).forEach((b) => b.addEventListener('click', async () => { await api('POST', '/api/lockouts/unlock', { key: b.dataset.unlock }); load(); }));
+      const locksHtml = locks.length ? `<table><thead><tr><th>${T('Klucz', 'Key')}</th><th>${T('Do', 'Until')}</th><th></th></tr></thead><tbody>${locks.map((l) => `<tr><td>${esc(l.key)}</td><td>${esc(fmtTs(l.until))}</td><td><button class="outline" data-unlock="${esc(l.key)}">${T('Odblokuj', 'Unlock')}</button></td></tr>`).join('')}</tbody></table>` : `<div class="empty">${T('Brak blokad', 'No lockouts')}</div>`;
+      if (stableHtml($('#locks'), locksHtml)) {
+        $$('[data-unlock]', v).forEach((b) => b.addEventListener('click', async () => { await api('POST', '/api/lockouts/unlock', { key: b.dataset.unlock }); load(); }));
+      }
     }
     $('#u-q', v).addEventListener('input', draw);
     every(15000, () => load().catch(() => {}));
@@ -706,7 +751,7 @@
     const verdictFail = r.checks[0] && r.checks[0].level === 'fail';
     const advice = verdictFail ? `<h3 class="sub-h">${T('Zalecane rekordy DNS (wystarczy jeden z nich)', 'Recommended DNS records (one of them is enough)')}</h3><pre class="code">${esc(r.dns_records.join('\n'))}</pre>
       <h3 class="sub-h">${T('Przykład nginx dla autodiscover.' + r.domain, 'nginx example for autodiscover.' + r.domain)}</h3><pre class="code">${esc(r.nginx)}</pre>` : '';
-    return `<h3 class="sub-h">@${esc(r.domain)}</h3><table><thead><tr><th>${T('Wynik', 'Result')}</th><th>${T('Sprawdzenie', 'Check')}</th><th>${T('Szczegóły', 'Details')}</th></tr></thead><tbody>${rows}</tbody></table>${advice}`;
+    return `<h3 class="sub-h">@${esc(r.domain)}</h3><div class="table-scroll"><table><thead><tr><th>${T('Wynik', 'Result')}</th><th>${T('Sprawdzenie', 'Check')}</th><th>${T('Szczegóły', 'Details')}</th></tr></thead><tbody>${rows}</tbody></table></div>${advice}`;
   }
 
   PAGES.autodiscover = (v) => settingsPage(v, 'PROTOCOL', 'Autodiscover',
@@ -853,23 +898,43 @@
       $('#tab-log').hidden = t.dataset.tab !== 'log';
       $('#tab-audit').hidden = t.dataset.tab !== 'audit';
     }));
+    let lastLogHtml = '';
+    let lqTimer;
     async function logs() {
-      if (!$('#lf').checked) return;
+      const auto = $('#lf', v);
+      if (!auto || !auto.checked) return;
       const q = new URLSearchParams({ n: '800' });
-      if ($('#lv').value) q.set('level', $('#lv').value);
-      if ($('#lq').value.trim()) q.set('q', $('#lq').value.trim());
+      if ($('#lv', v).value) q.set('level', $('#lv', v).value);
+      if ($('#lq', v).value.trim()) q.set('q', $('#lq', v).value.trim());
       const l = await api('GET', `/api/logs?${q}`);
-      const box = $('#logbox');
+      const box = $('#logbox', v);
+      if (!box) return;
       const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
-      box.innerHTML = l.map((x) => `<div class="feed-row"><span class="t">${esc(fmtTime(x.ts))}</span><span class="${x.level === 'ERROR' || x.level === 'WARN' ? 'err' : 'cmd'}">${esc(x.level)}</span><span>${esc(x.message)}</span><span></span><span></span></div>`).join('') || `<div class="empty">-</div>`;
+      const boxScroll = box.scrollTop;
+      const pageX = window.scrollX;
+      const pageY = window.scrollY;
+      const html = l.map((x) => `<div class="feed-row log-row"><span class="t">${esc(fmtTime(x.ts))}</span><span class="${x.level === 'ERROR' || x.level === 'WARN' ? 'err' : 'cmd'}">${esc(x.level)}</span><span class="log-message">${esc(x.message)}</span></div>`).join('') || `<div class="empty">-</div>`;
+      if (html === lastLogHtml) return;
+      lastLogHtml = html;
+      box.innerHTML = html;
       if (atBottom) box.scrollTop = box.scrollHeight;
+      else box.scrollTop = Math.min(boxScroll, Math.max(0, box.scrollHeight - box.clientHeight));
+
+      // Safari can move the document viewport when a periodically refreshed
+      // block changes height. Keep the user's current page position stable.
+      const restorePageScroll = () => {
+        if (Math.abs(window.scrollY - pageY) > 1 || Math.abs(window.scrollX - pageX) > 1) window.scrollTo(pageX, pageY);
+      };
+      restorePageScroll();
+      requestAnimationFrame(restorePageScroll);
     }
     async function audit() {
       const a = await api('GET', '/api/audit');
-      $('#auditbox').innerHTML = a.length ? `<table><thead><tr><th>${T('Czas', 'Time')}</th><th>${T('Kto', 'Actor')}</th><th>${T('Akcja', 'Action')}</th><th>${T('Cel', 'Target')}</th><th>IP</th><th>${T('Szczegóły', 'Details')}</th></tr></thead><tbody>${a.map((e) => `<tr><td>${esc(fmtTs(e.ts))}</td><td>${esc(e.actor)}</td><td>${esc(e.action)}</td><td>${esc(e.target)}</td><td>${esc(e.ip)}</td><td>${esc(e.details)}</td></tr>`).join('')}</tbody></table>` : `<div class="empty">-</div>`;
+      const html = a.length ? `<table><thead><tr><th>${T('Czas', 'Time')}</th><th>${T('Kto', 'Actor')}</th><th>${T('Akcja', 'Action')}</th><th>${T('Cel', 'Target')}</th><th>IP</th><th>${T('Szczegóły', 'Details')}</th></tr></thead><tbody>${a.map((e) => `<tr><td>${esc(fmtTs(e.ts))}</td><td>${esc(e.actor)}</td><td>${esc(e.action)}</td><td>${esc(e.target)}</td><td>${esc(e.ip)}</td><td class="wrap">${esc(e.details)}</td></tr>`).join('')}</tbody></table>` : `<div class="empty">-</div>`;
+      stableHtml($('#auditbox'), html);
     }
-    $('#lv').addEventListener('change', logs);
-    $('#lq').addEventListener('input', () => { clearTimeout(PAGES._lq); PAGES._lq = setTimeout(logs, 300); });
+    $('#lv', v).addEventListener('change', logs);
+    $('#lq', v).addEventListener('input', () => { clearTimeout(lqTimer); lqTimer = setTimeout(logs, 300); });
     every(3000, () => logs().catch(() => {}));
     every(30000, () => audit().catch(() => {}));
   };
@@ -920,7 +985,7 @@ location ~* ^/autodiscover/autodiscover\\.xml$ {
     $('#auth').hidden = false;
     S.setup = !!setup;
     setAuthTexts(S.setup);
-    $('#username').focus();
+    if (!window.matchMedia('(pointer: coarse)').matches) $('#username').focus();
   }
 
   async function boot() {
@@ -933,7 +998,7 @@ location ~* ^/autodiscover/autodiscover\\.xml$ {
     $('#auth').hidden = true;
     $('#shell').hidden = false;
     $('#whoami').textContent = sess.username;
-    $('#logout').textContent = T('Zablokuj', 'Lock');
+    $('#logout').textContent = T('Wyloguj', 'Log out');
     $('#theme').title = T('Motyw jasny/ciemny', 'Light/dark theme');
     document.title = `${sess.server_name || 'ActivePush'} / Control room`;
     go();
@@ -962,14 +1027,12 @@ location ~* ^/autodiscover/autodiscover\\.xml$ {
     const t = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
     document.documentElement.dataset.theme = t;
     store.set('ap.theme', t);
-    if (S.session) go();
+    if (S.session) go({ preserveScroll: true });
   });
   const langSel = $('#lang');
   langSel.value = LANG;
   document.documentElement.lang = LANG;
   langSel.addEventListener('change', () => { LANG = langSel.value; store.set('ap.lang', LANG); location.reload(); });
   window.addEventListener('hashchange', () => { if (S.session) go(); });
-  let resizeT;
-  window.addEventListener('resize', () => { clearTimeout(resizeT); resizeT = setTimeout(() => { if (S.session && S.page === 'overview') go(); }, 400); });
   boot();
 })();

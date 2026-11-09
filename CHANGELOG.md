@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.9 - 2026-11-09
+
+- Administration panel: mobile/Safari usability pass. Logs now wrap and remain readable, the top user controls and
+  auto-refresh control use a stable mobile layout, and the session action is labelled Log out / Wyloguj.
+- Periodic refreshes preserve document and horizontal table scroll positions; the Overview is no longer fully
+  rebuilt on Safari resize events caused by browser chrome, and theme changes keep the current scroll position.
+- iPhone/iPad form controls use a mobile-safe font size to prevent Safari focus zoom; touch targets, card headers,
+  policy actions, live feeds, dialogs, toasts, tables and long diagnostic/code content adapt better to narrow screens.
+- Live, Devices, Mailboxes and Audit refreshes avoid unnecessary DOM replacement and preserve table position;
+  chart values can also be inspected by tapping.
+
 ## 0.1.8 - 2026-11-08
 
 - Port 8081 landing page reduced to the flat application logo centred on the page (no gradients, shadows, text
