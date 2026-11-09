@@ -365,6 +365,43 @@ td .sub { display: block; color: var(--muted); font-size: 10px; }
   .toolbar { align-items: stretch; }
   .toolbar > select, .toolbar > input:not([type=checkbox]) { width: 100%; min-width: 0; flex: 1 1 100%; }
   .toolbar .check { flex: 0 0 auto; width: auto; min-height: 40px; align-self: flex-start; }
+
+  /* Devices is a data-dense table on desktop, but a readable card list on phones. */
+  #dev-table { overflow: visible; }
+  .devices-table, .devices-table tbody { display: block; width: 100%; }
+  .devices-table thead { display: none; }
+  .devices-table tr {
+    display: block; width: 100%; padding: 10px 0; border-bottom: 1px solid var(--row-line);
+  }
+  .devices-table tr:last-child { border-bottom: 0; }
+  .devices-table td {
+    display: grid; grid-template-columns: minmax(78px, 92px) minmax(0, 1fr); gap: 10px;
+    align-items: start; width: 100%; max-width: none; min-width: 0; padding: 5px 0;
+    border: 0; overflow: visible; text-overflow: clip; white-space: normal; text-align: left;
+    overflow-wrap: anywhere; word-break: normal;
+  }
+  .devices-table td::before {
+    content: attr(data-label); color: var(--muted); font: 9.5px var(--mono);
+    letter-spacing: .6px; text-transform: uppercase; padding-top: 2px;
+  }
+  .devices-table td.num { text-align: left; }
+  .devices-table td:first-child {
+    display: block; padding: 2px 0 8px; font-size: 13px;
+  }
+  .devices-table td:first-child::before { display: none; }
+  .devices-table td:first-child .sub { margin-top: 3px; overflow-wrap: anywhere; }
+  .devices-table .device-mailboxes {
+    display: grid; grid-template-columns: minmax(78px, 92px) minmax(0, 1fr);
+  }
+  .devices-table .device-mailboxes > .chip {
+    grid-column: 2; justify-self: start; max-width: 100%; min-width: 0; margin: 1px 0 4px;
+    min-height: 34px; padding: 5px 9px; border-radius: var(--r-control); text-align: left;
+    white-space: normal; overflow-wrap: anywhere; word-break: normal;
+  }
+  .devices-table .device-mailboxes > .chip > span:last-child { min-width: 0; overflow-wrap: anywhere; }
+  .devices-table .device-mailboxes::before { grid-row: 1 / span 20; }
+  .devices-table td:last-child { padding-bottom: 2px; }
+
   #logbox.feed { max-height: none; overflow-y: visible; }
   .feed-row { grid-template-columns: 52px minmax(0, 1fr) 54px; gap: 6px; }
   .feed-row.log-row { grid-template-columns: 52px 46px minmax(0, 1fr); }

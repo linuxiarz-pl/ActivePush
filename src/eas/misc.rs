@@ -139,19 +139,34 @@ pub async fn find_people(ctx: &mut Ctx, query: &str, limit: usize) -> Result<Vec
             true,
         ));
     }
-    if let Ok(cols) = client.collections(&home, dav::DavKind::AddressBook).await {
-        for c in cols {
-            let p = dav::encode_path(&c.href);
-            if !books.iter().any(|(b, _)| *b == p) {
-                books.push((p, false));
+    let mut last_error = None;
+    match client.collections(&home, dav::DavKind::AddressBook).await {
+        Ok(cols) => {
+            for c in cols {
+                let p = dav::encode_path(&c.href);
+                if !books.iter().any(|(b, _)| *b == p) {
+                    books.push((p, false));
+                }
             }
         }
+        Err(e) if books.is_empty() => return Err(e),
+        Err(e) => {
+            tracing::debug!("address-book discovery failed, trying configured GAL path: {e:#}");
+            last_error = Some(e);
+        }
     }
+    let mut searches = 0usize;
+    let mut successful_searches = 0usize;
     for (b, gal) in books {
+        searches += 1;
         let res = match client.search_cards(&b, q).await {
-            Ok(r) => r,
+            Ok(r) => {
+                successful_searches += 1;
+                r
+            }
             Err(e) => {
                 tracing::debug!("GAL search in {b} failed: {e:#}");
+                last_error = Some(e);
                 continue;
             }
         };
@@ -173,6 +188,11 @@ pub async fn find_people(ctx: &mut Ctx, query: &str, limit: usize) -> Result<Vec
                     return Ok(out);
                 }
             }
+        }
+    }
+    if searches > 0 && successful_searches == 0 {
+        if let Some(e) = last_error {
+            return Err(e);
         }
     }
     Ok(out)
@@ -213,10 +233,12 @@ pub async fn search(ctx: &mut Ctx, req: Option<Element>) -> Result<Reply> {
     match name.to_ascii_lowercase().as_str() {
         "gal" => {
             let q = store.child_text("Search:Query").unwrap_or_default();
-            let people = find_people(ctx, &q, to + 1).await.unwrap_or_default();
+            let people = find_people(ctx, &q, to + 1).await?;
             st.push_text("Search:Status", "1");
             let total = people.len();
+            let mut emitted = 0u64;
             for p in people.into_iter().skip(from).take(to + 1 - from) {
+                emitted = emitted.saturating_add(1);
                 let s = p.summary;
                 let mut props = Element::new("Search:Properties");
                 props.push_text(
@@ -261,7 +283,7 @@ pub async fn search(ctx: &mut Ctx, req: Option<Element>) -> Result<Reply> {
                 );
             }
             st.push_text("Search:Total", total.to_string());
-            ctx.items_out += total as u64;
+            ctx.items_out = ctx.items_out.saturating_add(emitted);
         }
         "mailbox" => {
             let Some(query) = store.child("Search:Query") else {
@@ -394,7 +416,7 @@ pub async fn resolve_recipients(ctx: &mut Ctx, req: Option<Element>) -> Result<R
     root.push_text("ResolveRecipients:Status", "1");
     for to in req.children_named("ResolveRecipients:To") {
         let q = to.text_value();
-        let people = find_people(ctx, &q, max_amb).await.unwrap_or_default();
+        let people = find_people(ctx, &q, max_amb).await?;
         let mut resp =
             Element::new("ResolveRecipients:Response").with_text("ResolveRecipients:To", q.clone());
         let mut recips: Vec<(u8, String, String)> = people

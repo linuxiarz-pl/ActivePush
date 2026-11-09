@@ -284,7 +284,7 @@ async fn run(cli: Cli) -> Result<()> {
                     &format!("revision {rev}"),
                 )
                 .await;
-                println!("Settings stored (revision {rev}). Restart the service or save in the panel to apply live.");
+                println!("Settings stored and applied live (revision {rev}).");
                 Ok(())
             }
             ConfigCmd::Validate { file } => {
@@ -420,8 +420,7 @@ async fn serve(app: Arc<App>) -> Result<()> {
     );
     let has_admin: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM admins")
         .fetch_one(&app.db)
-        .await
-        .unwrap_or(0);
+        .await?;
     if has_admin == 0 {
         tracing::warn!(
             "no administrator yet - run `active-push admin setup-token` and open the panel"

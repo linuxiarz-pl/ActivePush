@@ -22,7 +22,7 @@ pub async fn send(
     if recipients.is_empty() {
         bail!("message has no recipients");
     }
-    if raw.len() as u64 > cfg.max_message_mb * 1024 * 1024 {
+    if raw.len() as u64 > cfg.max_message_mb.saturating_mul(1024 * 1024) {
         bail!("message too large");
     }
     let from_addr: Address = from

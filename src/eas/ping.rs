@@ -173,9 +173,15 @@ pub async fn wait_for_changes(
         // initial check: changes that happened while the device was not pinging
         let mut changed = Vec::new();
         for w in watched.iter_mut() {
-            w.sig = ctx.sess.signature(&w.folder).await.unwrap_or_default();
             let st = state::load_latest::<CollectionState>(ctx, &w.id).await?;
             let stored = st.map(|(_, _, s)| s.signature).unwrap_or_default();
+            w.sig = match ctx.sess.signature(&w.folder).await {
+                Ok(sig) => sig,
+                Err(e) => {
+                    tracing::debug!("initial ping signature failed: {e:#}");
+                    stored.clone()
+                }
+            };
             if (stored.is_empty() || stored != w.sig)
                 && has_changes(ctx, &w.id.clone(), &w.folder.clone()).await?
             {
@@ -185,7 +191,10 @@ pub async fn wait_for_changes(
         if !changed.is_empty() {
             return Ok(Some(changed));
         }
-        let deadline = Instant::now() + Duration::from_secs(lifetime.saturating_sub(5).max(5));
+        let wait_for = Duration::from_secs(lifetime.saturating_sub(5).max(5));
+        let deadline = Instant::now()
+            .checked_add(wait_for)
+            .ok_or_else(|| anyhow::anyhow!("heartbeat interval too large"))?;
         let interval = Duration::from_secs(ctx.s.ping.check_interval_secs.max(5));
         let mut checks = 0u32;
         loop {

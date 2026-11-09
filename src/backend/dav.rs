@@ -122,7 +122,10 @@ impl DavClient {
             .with_context(|| format!("DAV {method} {href}"))?;
         let status = resp.status();
         let headers = resp.headers().clone();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp
+            .text()
+            .await
+            .with_context(|| format!("DAV {method} {href} response body"))?;
         if status == StatusCode::UNAUTHORIZED {
             bail!("DAV authentication failed");
         }

@@ -12,14 +12,24 @@
   let LANG = store.get('ap.lang', 'en');
   const T = (pl, en) => (LANG === 'pl' ? pl : en);
 
-  const S = { session: null, csrf: '', settings: null, timezones: [], timers: [], sse: null, page: 'overview', devices: [] };
+  const S = { session: null, csrf: '', settings: null, settingsRev: 0, timezones: [], timers: [], sse: null, controller: null, navGen: 0, page: 'overview', devices: [] };
 
   function clearTimers() {
     S.timers.forEach((t) => clearInterval(t));
     S.timers = [];
     if (S.sse) { S.sse.close(); S.sse = null; }
+    if (S.controller) { S.controller.abort(); S.controller = null; }
   }
-  function every(ms, fn) { fn(); S.timers.push(setInterval(fn, ms)); }
+  function every(ms, fn) {
+    let running = false;
+    const run = async () => {
+      if (running) return;
+      running = true;
+      try { await fn(); } finally { running = false; }
+    };
+    run().catch((e) => { if (e?.name !== 'AbortError') toast(e.message, true); });
+    S.timers.push(setInterval(() => run().catch(() => {}), ms));
+  }
 
   // ------------------------------------------------------------------ formatting
   const fmtNum = (n) => (n == null ? '-' : Number(n).toLocaleString(LANG === 'pl' ? 'pl-PL' : 'en-US'));
@@ -49,7 +59,7 @@
 
   // ------------------------------------------------------------------ api
   async function api(method, path, body) {
-    const opt = { method, credentials: 'same-origin', headers: {} };
+    const opt = { method, credentials: 'same-origin', headers: {}, ...(S.controller ? { signal: S.controller.signal } : {}) };
     if (method !== 'GET') opt.headers['X-CSRF-Token'] = S.csrf;
     if (body !== undefined) {
       opt.headers['Content-Type'] = 'application/json';
@@ -241,18 +251,23 @@
     const pageX = window.scrollX, pageY = window.scrollY;
     const id = (location.hash || '#overview').slice(1).split('/')[0];
     S.page = PAGES[id] ? id : 'overview';
+    const gen = ++S.navGen;
     clearTimers();
+    S.controller = new AbortController();
     closeModal();
     renderNav();
     $('#page-label').textContent = navLabel(S.page);
     const v = $('#view');
     v.innerHTML = '';
     PAGES[S.page](v).then(() => {
-      if (!preserveScroll) return;
+      if (gen !== S.navGen || !preserveScroll) return;
       const restore = () => window.scrollTo(pageX, pageY);
       restore();
       requestAnimationFrame(restore);
-    }).catch((e) => { v.innerHTML = `<div class="notice">${esc(e.message)}</div>`; });
+    }).catch((e) => {
+      if (gen !== S.navGen || e?.name === 'AbortError') return;
+      v.innerHTML = `<div class="notice">${esc(e.message)}</div>`;
+    });
   }
 
   function head(eyebrow, title, desc, actions = '') {
@@ -441,14 +456,14 @@
         .sort((a, b2) => b2[0].last_seen - a[0].last_seen);
       const physical = new Set(S.devices.map((d) => d.device_id)).size;
       $('#dev-n').textContent = T(`${rows.length} / ${physical} urządzeń · ${list.length} partnerstw`, `${rows.length} / ${physical} devices · ${list.length} partnerships`);
-      const devHtml = rows.length ? `<table><thead><tr><th>${T('Urządzenie', 'Device')}</th><th>${T('Skrzynki', 'Mailboxes')}</th><th>OS</th><th>AS</th><th>${T('Ostatnio', 'Last seen')}</th><th>IP</th><th class="num">${T('Żądania', 'Requests')}</th><th>${T('Stan', 'State')}</th></tr></thead><tbody>${rows.map((g) => {
+      const devHtml = rows.length ? `<table class="devices-table"><thead><tr><th>${T('Urządzenie', 'Device')}</th><th>${T('Skrzynki', 'Mailboxes')}</th><th>OS</th><th>AS</th><th>${T('Ostatnio', 'Last seen')}</th><th>IP</th><th class="num">${T('Żądania', 'Requests')}</th><th>${T('Stan', 'State')}</th></tr></thead><tbody>${rows.map((g) => {
         const d = g[0];
         const merged = { ...d, pinging: g.some((x) => x.pinging), blocked: g.some((x) => x.blocked), approved: g.every((x) => x.approved), wipe_status: Math.max(...g.map((x) => x.wipe_status)) };
         return `<tr class="clickable" data-id="${d.id}">
-        <td>${esc(d.friendly_name || d.model || d.device_type)}<span class="sub">${esc(d.device_type)} · ${esc(d.device_id)}</span></td>
-        <td class="wrap">${g.map((x) => `<button class="chip" data-pid="${x.id}" title="${esc(ago(x.last_seen))}">${x.pinging ? '<span class="signal"></span>' : ''}${esc(x.username)}</button>`).join('')}</td>
-        <td>${esc(d.os || '-')}</td><td>${esc(d.as_version || '-')}</td><td title="${esc(fmtTs(d.last_seen))}">${esc(ago(d.last_seen))}<span class="sub">${esc(d.last_command)}</span></td>
-        <td>${esc(d.last_ip)}</td><td class="num">${fmtNum(g.reduce((a, x) => a + x.requests, 0))}</td><td>${deviceState(merged)}</td></tr>`;
+        <td data-label="${esc(T('Urządzenie', 'Device'))}">${esc(d.friendly_name || d.model || d.device_type)}<span class="sub">${esc(d.device_type)} · ${esc(d.device_id)}</span></td>
+        <td class="wrap device-mailboxes" data-label="${esc(T('Skrzynki', 'Mailboxes'))}">${g.map((x) => `<button class="chip" data-pid="${x.id}" title="${esc(ago(x.last_seen))}">${x.pinging ? '<span class="signal"></span>' : ''}<span>${esc(x.username)}</span></button>`).join('')}</td>
+        <td data-label="OS">${esc(d.os || '-')}</td><td data-label="AS">${esc(d.as_version || '-')}</td><td data-label="${esc(T('Ostatnio', 'Last seen'))}" title="${esc(fmtTs(d.last_seen))}">${esc(ago(d.last_seen))}<span class="sub">${esc(d.last_command)}</span></td>
+        <td data-label="IP">${esc(d.last_ip)}</td><td class="num" data-label="${esc(T('Żądania', 'Requests'))}">${fmtNum(g.reduce((a, x) => a + x.requests, 0))}</td><td data-label="${esc(T('Stan', 'State'))}">${deviceState(merged)}</td></tr>`;
       }).join('')}</tbody></table>` : `<div class="empty">${T('Brak urządzeń', 'No devices')}</div>`;
       if (stableHtml($('#dev-table'), devHtml)) {
         $$('.chip[data-pid]', v).forEach((c) => c.addEventListener('click', (e) => { e.stopPropagation(); deviceDialog(Number(c.dataset.pid), load); }));
@@ -521,7 +536,7 @@
     let users = [];
     const draw = () => {
       const s = $('#u-q', v).value.trim().toLowerCase();
-      const list = users.filter((u) => !s || u.username.includes(s));
+      const list = users.filter((u) => !s || u.username.toLowerCase().includes(s));
       const usersHtml = list.length ? `<table><thead><tr><th>${T('Skrzynka', 'Mailbox')}</th><th>${T('Urządzenia', 'Devices')}</th><th>${T('Na tym samym urządzeniu', 'Same device as')}</th><th class="num">PUSH</th><th class="num">${T('Żądania', 'Requests')}</th><th>${T('Ostatnio', 'Last seen')}</th><th>${T('Polityka', 'Policy')}</th><th>${T('Stan', 'State')}</th><th></th></tr></thead><tbody>${list.map((u) => `<tr><td>${esc(u.username)}</td>
         <td class="wrap">${esc((u.device_names || '-').split(',').join(', '))}<span class="sub">${u.devices} ${T('partnerstw', 'partnership(s)')}</span></td>
         <td class="wrap">${u.same_device ? u.same_device.split(',').map((x) => `<span class="chip">${esc(x)}</span>`).join('') : '<span class="fine">-</span>'}</td>
@@ -558,11 +573,13 @@
   async function loadSettings() {
     const r = await api('GET', '/api/settings');
     S.settings = r.settings;
+    S.settingsRev = Number(r.revision || 0);
     S.timezones = r.timezones;
     return JSON.parse(JSON.stringify(r.settings));
   }
   async function saveSettings(s) {
-    const r = await api('PUT', '/api/settings', s);
+    const r = await api('PUT', '/api/settings', { ...s, _revision: S.settingsRev });
+    S.settingsRev = Number(r.revision || S.settingsRev);
     toast(T(`Zapisano i zastosowano (rewizja ${r.revision})`, `Saved and applied (revision ${r.revision})`));
     return loadSettings();
   }
@@ -807,30 +824,62 @@
           pf.innerHTML = `<div class="form-grid">${fieldHtml({ p }, ['p.name', T('Nazwa', 'Name'), 'text'])}${POLICY_FIELDS().map((f) => fieldHtml({ p }, [`p.${f[0]}`, f[1], f[2]])).join('')}</div>`;
           $$('[data-path]', pf).forEach((el) => { el.dataset.pol = el.dataset.path.slice(2); el.removeAttribute('data-path'); });
         };
+        const userBox = $('#pol-users', form);
+        const defaultSel = $('[data-path="provisioning.default_policy"]', form);
+        const rewriteAssignments = (from, to) => {
+          userBox.value = userBox.value.split('\n').map((line) => {
+            const i = line.indexOf('=');
+            if (i < 0) return line;
+            return line.slice(i + 1).trim() === from ? `${line.slice(0, i)}=${to}` : line;
+          }).join('\n');
+        };
         const keep = () => {
           const p = s.provisioning.policies[sel];
+          const oldName = p.name;
           $$('[data-pol]', pf).forEach((el) => {
             const k = el.dataset.pol;
             p[k] = el.type === 'checkbox' ? el.checked : el.type === 'number' ? Number(el.value) : el.value.trim();
           });
+          if (p.name !== oldName) {
+            const opt = $(`#pol-sel option[value="${sel}"]`, form);
+            if (opt) opt.textContent = p.name;
+            const dopt = Array.from(defaultSel.options).find((o) => o.value === oldName);
+            if (dopt) { dopt.value = p.name; dopt.textContent = p.name; }
+            if (s.provisioning.default_policy === oldName) s.provisioning.default_policy = p.name;
+            s.provisioning.user_policies.forEach((a) => { if (a.policy === oldName) a.policy = p.name; });
+            rewriteAssignments(oldName, p.name);
+            defaultSel.value = s.provisioning.default_policy;
+          }
         };
         $('#pol-sel', form).addEventListener('change', (e) => { keep(); sel = Number(e.target.value); drawPol(); });
         $('#pol-add', form).addEventListener('click', () => {
           keep();
           const c = JSON.parse(JSON.stringify(s.provisioning.policies[sel]));
-          c.name = `${c.name}-copy`;
+          const base = `${c.name}-copy`;
+          c.name = base;
+          let n = 2;
+          while (s.provisioning.policies.some((p) => p.name === c.name)) c.name = `${base}-${n++}`;
           s.provisioning.policies.push(c);
           sel = s.provisioning.policies.length - 1;
           $('#pol-sel', form).insertAdjacentHTML('beforeend', `<option value="${sel}">${esc(c.name)}</option>`);
+          defaultSel.insertAdjacentHTML('beforeend', `<option value="${esc(c.name)}">${esc(c.name)}</option>`);
           $('#pol-sel', form).value = String(sel);
           drawPol();
           $('#dirty').hidden = false;
         });
         $('#pol-del', form).addEventListener('click', () => {
           if (s.provisioning.policies.length < 2) { toast(T('Musi zostać przynajmniej jedna polityka', 'At least one policy is required'), true); return; }
+          keep();
+          const removed = s.provisioning.policies[sel].name;
           s.provisioning.policies.splice(sel, 1);
           sel = 0;
+          const fallback = s.provisioning.policies[0].name;
+          if (s.provisioning.default_policy === removed) s.provisioning.default_policy = fallback;
+          s.provisioning.user_policies.forEach((a) => { if (a.policy === removed) a.policy = s.provisioning.default_policy; });
+          rewriteAssignments(removed, s.provisioning.default_policy);
           $('#pol-sel', form).innerHTML = s.provisioning.policies.map((p, i) => `<option value="${i}">${esc(p.name)}</option>`).join('');
+          defaultSel.innerHTML = s.provisioning.policies.map((p) => `<option value="${esc(p.name)}">${esc(p.name)}</option>`).join('');
+          defaultSel.value = s.provisioning.default_policy;
           drawPol();
           $('#dirty').hidden = false;
         });
@@ -1019,7 +1068,7 @@ location ~* ^/autodiscover/autodiscover\\.xml$ {
     } catch (err) { msg.textContent = err.message; } finally { $('#auth-submit').disabled = false; }
   });
 
-  $('#logout').addEventListener('click', async () => { try { await api('POST', '/api/logout'); } catch { /* ignore */ } showAuth(false); });
+  $('#logout').addEventListener('click', async () => { try { await api('POST', '/api/logout'); showAuth(false); } catch (e) { showAuth(false); toast(e.message, true); } });
   $('#menu-toggle').addEventListener('click', () => $('#nav').classList.toggle('open'));
   const theme = store.get('ap.theme', 'dark');
   document.documentElement.dataset.theme = theme;

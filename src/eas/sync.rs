@@ -418,6 +418,14 @@ async fn sync_collection(ctx: &mut Ctx, c: &ColReq, budget: &mut u32) -> Result<
             match tag {
                 "Add" => {
                     let client_id = cmd.child_text("AirSync:ClientId").unwrap_or_default();
+                    if client_id.trim().is_empty() {
+                        responses.push(
+                            Element::new("AirSync:Add")
+                                .with_text("AirSync:ClientId", client_id)
+                                .with_text("AirSync:Status", "6"),
+                        );
+                        continue;
+                    }
                     if let Some((_, sid)) = st.client_ids.iter().find(|(cid, _)| *cid == client_id)
                     {
                         responses.push(
@@ -467,6 +475,11 @@ async fn sync_collection(ctx: &mut Ctx, c: &ColReq, budget: &mut u32) -> Result<
                         continue;
                     };
                     let Some(app) = cmd.child("AirSync:ApplicationData") else {
+                        responses.push(
+                            Element::new("AirSync:Change")
+                                .with_text("AirSync:ServerId", sid)
+                                .with_text("AirSync:Status", "6"),
+                        );
                         continue;
                     };
                     match client_change(ctx, &folder, &id, app, st.items.get(&id).cloned()).await {
@@ -502,36 +515,56 @@ async fn sync_collection(ctx: &mut Ctx, c: &ColReq, budget: &mut u32) -> Result<
                 "Delete" => {
                     let sid = cmd.child_text("AirSync:ServerId").unwrap_or_default();
                     let Some(id) = parse_server_id(ctx, &sid, &folder.id).await? else {
-                        continue;
-                    };
-                    let r = match kind {
-                        Kind::Mail => match id.parse::<u32>() {
-                            Ok(uid) => ctx.sess.mail_delete(&folder, uid, deletes_as_moves).await,
-                            Err(_) => Ok(()),
-                        },
-                        _ => ctx.sess.dav_delete(&folder, &id).await,
-                    };
-                    if let Err(e) = r {
-                        tracing::warn!(user = %ctx.user(), collection = %c.id, "client Delete failed: {e:#}");
                         responses.push(
                             Element::new("AirSync:Delete")
                                 .with_text("AirSync:ServerId", sid)
                                 .with_text("AirSync:Status", "8"),
                         );
+                        continue;
+                    };
+                    let r = match kind {
+                        Kind::Mail => match id.parse::<u32>() {
+                            Ok(uid) => ctx.sess.mail_delete(&folder, uid, deletes_as_moves).await,
+                            Err(_) => {
+                                responses.push(
+                                    Element::new("AirSync:Delete")
+                                        .with_text("AirSync:ServerId", sid)
+                                        .with_text("AirSync:Status", "8"),
+                                );
+                                continue;
+                            }
+                        },
+                        _ => ctx.sess.dav_delete(&folder, &id).await,
+                    };
+                    match r {
+                        Ok(()) => {
+                            st.items.remove(&id);
+                            dirty = true;
+                        }
+                        Err(e) => {
+                            tracing::warn!(user = %ctx.user(), collection = %c.id, "client Delete failed: {e:#}");
+                            responses.push(
+                                Element::new("AirSync:Delete")
+                                    .with_text("AirSync:ServerId", sid)
+                                    .with_text("AirSync:Status", "8"),
+                            );
+                        }
                     }
-                    st.items.remove(&id);
-                    dirty = true;
                 }
                 "Fetch" => {
                     let sid = cmd.child_text("AirSync:ServerId").unwrap_or_default();
-                    let id = parse_server_id(ctx, &sid, &folder.id)
-                        .await?
-                        .unwrap_or_default();
+                    let Some(id) = parse_server_id(ctx, &sid, &folder.id).await? else {
+                        responses.push(
+                            Element::new("AirSync:Fetch")
+                                .with_text("AirSync:ServerId", sid)
+                                .with_text("AirSync:Status", "8"),
+                        );
+                        continue;
+                    };
                     let fetched = ctx
                         .sess
                         .fetch(&folder, std::slice::from_ref(&id))
-                        .await
-                        .unwrap_or_default();
+                        .await?;
                     let mut el =
                         Element::new("AirSync:Fetch").with_text("AirSync:ServerId", sid.clone());
                     match fetched
@@ -565,10 +598,15 @@ async fn sync_collection(ctx: &mut Ctx, c: &ColReq, budget: &mut u32) -> Result<
     let mut item_count = st.items.len() as i64;
     let mut sig_changed = false;
     if get_changes && *budget > 0 {
-        let sig = ctx.sess.signature(&folder).await.unwrap_or_default();
-        if sig != st.signature {
-            st.signature = sig;
-            sig_changed = true;
+        match ctx.sess.signature(&folder).await {
+            Ok(sig) if sig != st.signature => {
+                st.signature = sig;
+                sig_changed = true;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::debug!(user = %ctx.user(), collection = %c.id, "signature unavailable: {e:#}");
+            }
         }
         let listing = match kind {
             Kind::Tasks if filter == 8 => ctx.sess.list(&folder, None).await?,
@@ -909,7 +947,7 @@ pub async fn get_item_estimate(ctx: &mut Ctx, req: Option<Element>) -> Result<Re
         let filter_req = c
             .child("AirSync:Options")
             .map(|o| Options::parse(o).filter_type)
-            .or_else(|| c.child_u32("AirSync:FilterType").map(|f| f as u8))
+            .or_else(|| c.child_u32("AirSync:FilterType").and_then(|f| u8::try_from(f).ok()))
             .unwrap_or(0);
         let resp = |status: &str, est: Option<usize>| {
             let mut col = Element::new("GetItemEstimate:Collection")

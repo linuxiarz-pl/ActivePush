@@ -99,14 +99,15 @@ pub async fn send_mail(ctx: &mut Ctx, req: Option<Element>, body: &[u8]) -> Resu
                     .await?
                     .and_then(|u| u.parse::<u32>().ok())
                 {
-                    if let Ok(m) = ctx.sess.fetch_mail(folder.path(), uid).await {
-                        original = Some((folder, uid, m.body));
+                    match ctx.sess.fetch_mail(folder.path(), uid).await {
+                        Ok(m) => original = Some((folder, uid, m.body)),
+                        Err(e) => return Ok(fail(ctx, 110, &format!("source fetch failed: {e:#}"))),
                     }
                 }
             }
         }
         if original.is_none() {
-            tracing::info!(user = %ctx.user(), "smart reply/forward source not found, sending as is");
+            return Ok(fail(ctx, 110, "smart reply/forward source not found"));
         }
     }
 
@@ -183,7 +184,8 @@ pub async fn send_mail(ctx: &mut Ctx, req: Option<Element>, body: &[u8]) -> Resu
                     tracing::warn!(user = %ctx.user(), "saving to Sent failed: {e:#}");
                 }
             }
-            _ => tracing::warn!(user = %ctx.user(), "no Sent folder found; copy not saved"),
+            Ok(None) => tracing::warn!(user = %ctx.user(), "no Sent folder found; copy not saved"),
+            Err(e) => tracing::warn!(user = %ctx.user(), "looking up Sent folder failed; copy not saved: {e:#}"),
         }
     }
     if let Some((folder, uid, _)) = &original {
@@ -192,7 +194,9 @@ pub async fn send_mail(ctx: &mut Ctx, req: Option<Element>, body: &[u8]) -> Resu
         } else {
             "\\Answered"
         };
-        let _ = ctx.sess.mail_add_flag(folder.path(), *uid, flag).await;
+        if let Err(e) = ctx.sess.mail_add_flag(folder.path(), *uid, flag).await {
+            tracing::warn!(user = %ctx.user(), uid, "could not mark smart reply/forward source: {e:#}");
+        }
     }
     Ok(Reply::Empty)
 }
@@ -410,8 +414,12 @@ pub async fn meeting_response(ctx: &mut Ctx, req: Option<Element>) -> Result<Rep
                             cal_id = Some(server_id(ctx, &cal_sid, &cal.id, &id).await?);
                         }
                     }
-                    // the device sends the reply e-mail itself; remove the invitation like Z-Push
-                    let _ = ctx.sess.mail_delete(&folder, uid, true).await;
+                    // the device sends the reply e-mail itself; remove the invitation like Z-Push.
+                    // The calendar response was already committed above, so a cleanup failure is
+                    // non-fatal but must not disappear silently.
+                    if let Err(e) = ctx.sess.mail_delete(&folder, uid, true).await {
+                        tracing::warn!(user = %ctx.user(), uid, "meeting response saved but invitation cleanup failed: {e:#}");
+                    }
                     Ok(cal_id)
                 }
                 Kind::Calendar => {

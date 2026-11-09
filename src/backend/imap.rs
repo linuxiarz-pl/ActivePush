@@ -513,10 +513,10 @@ impl ImapConn {
                 while let (Some(k), Some(val)) = (it.next(), it.next()) {
                     let n = val.as_u64().unwrap_or(0);
                     match k.as_str().unwrap_or_default().to_ascii_uppercase().as_str() {
-                        "MESSAGES" => st.messages = n as u32,
-                        "UIDNEXT" => st.uidnext = n as u32,
-                        "UIDVALIDITY" => st.uidvalidity = n as u32,
-                        "UNSEEN" => st.unseen = n as u32,
+                        "MESSAGES" => st.messages = n.min(u32::MAX as u64) as u32,
+                        "UIDNEXT" => st.uidnext = u32::try_from(n).unwrap_or(0),
+                        "UIDVALIDITY" => st.uidvalidity = u32::try_from(n).unwrap_or(0),
+                        "UNSEEN" => st.unseen = n.min(u32::MAX as u64) as u32,
                         "HIGHESTMODSEQ" => st.highestmodseq = n,
                         _ => {}
                     }
@@ -617,8 +617,8 @@ impl ImapConn {
             let mut it = items.iter();
             while let (Some(k), Some(val)) = (it.next(), it.next()) {
                 match k.as_str().unwrap_or_default().to_ascii_uppercase().as_str() {
-                    "UID" => info.uid = val.as_u64().unwrap_or(0) as u32,
-                    "RFC822.SIZE" => info.size = val.as_u64().unwrap_or(0) as u32,
+                    "UID" => info.uid = val.as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
+                    "RFC822.SIZE" => info.size = val.as_u64().map(|n| n.min(u32::MAX as u64) as u32).unwrap_or(0),
                     "FLAGS" => {
                         info.flags = val.as_list().iter().filter_map(|f| f.as_str()).collect()
                     }
@@ -668,8 +668,8 @@ impl ImapConn {
             while let (Some(k), Some(val)) = (it.next(), it.next()) {
                 let key = k.as_str().unwrap_or_default().to_ascii_uppercase();
                 match key.as_str() {
-                    "UID" => m.uid = val.as_u64().unwrap_or(0) as u32,
-                    "RFC822.SIZE" => m.size = val.as_u64().unwrap_or(0) as u32,
+                    "UID" => m.uid = val.as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
+                    "RFC822.SIZE" => m.size = val.as_u64().map(|n| n.min(u32::MAX as u64) as u32).unwrap_or(0),
                     "FLAGS" => m.flags = val.as_list().iter().filter_map(|f| f.as_str()).collect(),
                     "INTERNALDATE" => {
                         m.internal_date = val.as_str().and_then(|s| {
@@ -717,7 +717,12 @@ impl ImapConn {
         if self.has_cap("UIDPLUS") {
             self.run(&format!("UID EXPUNGE {uid}")).await.map(|_| ())
         } else {
-            self.run("EXPUNGE").await.map(|_| ())
+            // Plain EXPUNGE removes every message currently marked \Deleted in
+            // the selected mailbox. Without UIDPLUS we cannot safely expunge
+            // just this UID, so leave it marked deleted; ActiveSync listings
+            // already exclude \Deleted messages.
+            tracing::debug!(uid, "UIDPLUS unavailable; leaving message marked deleted");
+            Ok(())
         }
     }
 

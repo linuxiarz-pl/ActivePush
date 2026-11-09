@@ -96,38 +96,60 @@ fn cookie_token(h: &HeaderMap) -> Option<String> {
     })
 }
 
-async fn load_session(app: &App, h: &HeaderMap) -> Option<AdminSession> {
-    let tok = cookie_token(h)?;
+fn session_ttl_secs(app: &App) -> i64 {
+    app.settings()
+        .panel
+        .session_ttl_minutes
+        .max(5)
+        .saturating_mul(60)
+        .min(i64::MAX as u64) as i64
+}
+
+async fn load_session(app: &App, h: &HeaderMap) -> anyhow::Result<Option<AdminSession>> {
+    let Some(tok) = cookie_token(h) else {
+        return Ok(None);
+    };
     let th = sha256_hex(tok.as_bytes());
-    let r = sqlx::query(
+    let Some(r) = sqlx::query(
         "SELECT s.admin_id, s.csrf, a.username FROM admin_sessions s JOIN admins a ON a.id = s.admin_id WHERE s.token_hash = ? AND s.expires_at > ?",
     )
     .bind(&th)
     .bind(now())
     .fetch_optional(&app.db)
-    .await
-    .ok()??;
-    let ttl = app.settings().panel.session_ttl_minutes.max(5) as i64 * 60;
-    let _ =
-        sqlx::query("UPDATE admin_sessions SET last_seen = ?, expires_at = ? WHERE token_hash = ?")
-            .bind(now())
-            .bind(now() + ttl)
-            .bind(&th)
-            .execute(&app.db)
-            .await;
-    Some(AdminSession {
+    .await? else {
+        return Ok(None);
+    };
+    let ttl = session_ttl_secs(app);
+    let t = now();
+    if let Err(e) = sqlx::query("UPDATE admin_sessions SET last_seen = ?, expires_at = ? WHERE token_hash = ?")
+        .bind(t)
+        .bind(t.saturating_add(ttl))
+        .bind(&th)
+        .execute(&app.db)
+        .await
+    {
+        tracing::warn!("could not extend admin session: {e}");
+    }
+    Ok(Some(AdminSession {
         admin_id: r.get(0),
         csrf: r.get(1),
         username: r.get(2),
-    })
+    }))
 }
 
-fn is_https(app: &App, h: &HeaderMap) -> bool {
-    app.boot.admin_tls.is_some()
-        || h.get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .map(|v| v.eq_ignore_ascii_case("https"))
-            .unwrap_or(false)
+fn is_https(app: &App, peer: SocketAddr, h: &HeaderMap) -> bool {
+    if app.boot.admin_tls.is_some() {
+        return true;
+    }
+    let s = app.settings();
+    let peer_ip = util::normalize(peer.ip());
+    if !util::ip_in_any(&peer_ip, &s.security.trusted_proxies) {
+        return false;
+    }
+    h.get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
 }
 
 fn session_cookie(token: &str, secure: bool, max_age: i64) -> HeaderValue {
@@ -154,10 +176,11 @@ async fn security_headers(
     req: Request,
     next: Next,
 ) -> Response {
-    let nets = app.settings().panel.allowed_networks.clone();
+    let s = app.settings();
+    let nets = &s.panel.allowed_networks;
     if !nets.is_empty() {
-        let ip = util::normalize(peer.ip());
-        if !util::ip_in_any(&ip, &nets) {
+        let ip = crate::eas::client_ip(peer, req.headers(), &s);
+        if !util::ip_in_any(&ip, nets) {
             return StatusCode::FORBIDDEN.into_response();
         }
     }
@@ -186,8 +209,13 @@ async fn security_headers(
 
 /// Requires a valid session; non-GET requests also require the CSRF header.
 async fn require_auth(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Response {
-    let Some(sess) = load_session(&app, req.headers()).await else {
-        return err(StatusCode::UNAUTHORIZED, "not authenticated");
+    let sess = match load_session(&app, req.headers()).await {
+        Ok(Some(sess)) => sess,
+        Ok(None) => return err(StatusCode::UNAUTHORIZED, "not authenticated"),
+        Err(e) => {
+            tracing::error!("could not load admin session: {e}");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
+        }
     };
     if req.method() != Method::GET && req.method() != Method::HEAD {
         let ok = req
@@ -272,26 +300,35 @@ async fn panel_healthz(State(app): State<Arc<App>>) -> Response {
 
 // ------------------------------------------------------------------ auth endpoints
 
-async fn admin_count(app: &App) -> i64 {
-    sqlx::query_scalar("SELECT COUNT(*) FROM admins")
+async fn admin_count(app: &App) -> anyhow::Result<i64> {
+    Ok(sqlx::query_scalar("SELECT COUNT(*) FROM admins")
         .fetch_one(&app.db)
-        .await
-        .unwrap_or(0)
+        .await?)
 }
 
 async fn session_info(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    let setup = admin_count(&app).await == 0;
+    let setup = match admin_count(&app).await {
+        Ok(n) => n == 0,
+        Err(e) => {
+            tracing::error!("could not count administrators: {e}");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
+        }
+    };
     match load_session(&app, &headers).await {
-        Some(s) => Json(json!({
+        Ok(Some(s)) => Json(json!({
             "authenticated": true, "username": s.username, "csrf": s.csrf,
             "version": env!("CARGO_PKG_VERSION"), "setup_required": false,
             "server_name": app.settings().general.server_name,
         }))
         .into_response(),
-        None => Json(json!({
+        Ok(None) => Json(json!({
             "authenticated": false, "setup_required": setup, "version": env!("CARGO_PKG_VERSION"),
         }))
         .into_response(),
+        Err(e) => {
+            tracing::error!("could not load admin session: {e}");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
+        }
     }
 }
 
@@ -312,7 +349,8 @@ async fn create_session(
 ) -> anyhow::Result<Response> {
     let token = util::random_token(32);
     let csrf = util::random_token(24);
-    let ttl = app.settings().panel.session_ttl_minutes.max(5) as i64 * 60;
+    let ttl = session_ttl_secs(app);
+    let mut tx = app.db.begin().await?;
     sqlx::query(
         "INSERT INTO admin_sessions (token_hash, admin_id, csrf, created_at, expires_at, last_seen, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
@@ -320,17 +358,21 @@ async fn create_session(
     .bind(admin_id)
     .bind(&csrf)
     .bind(now())
-    .bind(now() + ttl)
+    .bind(now().saturating_add(ttl))
     .bind(now())
     .bind(ip)
     .bind(util::truncate_bytes(ua, 200))
-    .execute(&app.db)
+    .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE admins SET last_login = ? WHERE id = ?")
+    let updated = sqlx::query("UPDATE admins SET last_login = ? WHERE id = ?")
         .bind(now())
         .bind(admin_id)
-        .execute(&app.db)
+        .execute(&mut *tx)
         .await?;
+    if updated.rows_affected() != 1 {
+        anyhow::bail!("administrator no longer exists");
+    }
+    tx.commit().await?;
     let mut r = Json(json!({ "ok": true, "csrf": csrf })).into_response();
     r.headers_mut()
         .insert(header::SET_COOKIE, session_cookie(&token, secure, ttl));
@@ -351,12 +393,17 @@ async fn login(
             "Too many failed attempts, try again later",
         );
     }
-    let row = sqlx::query("SELECT id, password_hash FROM admins WHERE username = ?")
+    let row = match sqlx::query("SELECT id, password_hash FROM admins WHERE username = ?")
         .bind(&req.username)
         .fetch_optional(&app.db)
         .await
-        .ok()
-        .flatten();
+    {
+        Ok(row) => row,
+        Err(e) => {
+            tracing::error!("could not read administrator during login: {e}");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
+        }
+    };
     // constant work even for unknown users
     static DUMMY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let dummy =
@@ -378,7 +425,7 @@ async fn login(
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    create_session(&app, id, &ip, ua, is_https(&app, &headers))
+    create_session(&app, id, &ip, ua, is_https(&app, peer, &headers))
         .await
         .unwrap_or_else(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
 }
@@ -394,16 +441,51 @@ async fn setup(
     if app.auth.locked_until(&key).is_some() {
         return err(StatusCode::TOO_MANY_REQUESTS, "Too many attempts");
     }
-    if admin_count(&app).await > 0 {
+    if !valid_admin_name(&req.username) {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "Username: 3-64 characters A-Z a-z 0-9 _ . -",
+        );
+    }
+    if let Err(e) = password_ok(&req.password) {
+        return err(StatusCode::BAD_REQUEST, e);
+    }
+    let Ok(hash) = hash_password(&req.password) else {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "hash failed");
+    };
+
+    let mut tx = match app.db.begin().await {
+        Ok(tx) => tx,
+        Err(e) => {
+            tracing::error!("could not start setup transaction: {e}");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
+        }
+    };
+    let count: i64 = match sqlx::query_scalar("SELECT COUNT(*) FROM admins")
+        .fetch_one(&mut *tx)
+        .await
+    {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::error!("could not count administrators during setup: {e}");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
+        }
+    };
+    if count > 0 {
         return err(StatusCode::CONFLICT, "Administrator already exists");
     }
-    let stored: Option<(String, i64)> =
-        sqlx::query("SELECT token_hash, expires_at FROM setup_token WHERE id = 1")
-            .fetch_optional(&app.db)
-            .await
-            .ok()
-            .flatten()
-            .map(|r| (r.get(0), r.get(1)));
+    let stored: Option<(String, i64)> = match sqlx::query(
+        "SELECT token_hash, expires_at FROM setup_token WHERE id = 1",
+    )
+    .fetch_optional(&mut *tx)
+    .await
+    {
+        Ok(row) => row.map(|r| (r.get(0), r.get(1))),
+        Err(e) => {
+            tracing::error!("could not read setup token: {e}");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
+        }
+    };
     let valid = stored
         .map(|(h, exp)| {
             exp > now()
@@ -420,31 +502,39 @@ async fn setup(
             "Invalid or expired setup token (run: active-push admin setup-token)",
         );
     }
-    if !valid_admin_name(&req.username) {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "Username: 3-64 characters A-Z a-z 0-9 _ . -",
-        );
-    }
-    if let Err(e) = password_ok(&req.password) {
-        return err(StatusCode::BAD_REQUEST, e);
-    }
-    let Ok(hash) = hash_password(&req.password) else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "hash failed");
-    };
-    let r = sqlx::query("INSERT INTO admins (username, password_hash, created_at, password_changed_at) VALUES (?, ?, ?, ?) RETURNING id")
+
+    let row = match sqlx::query("INSERT INTO admins (username, password_hash, created_at, password_changed_at) VALUES (?, ?, ?, ?) RETURNING id")
         .bind(&req.username)
         .bind(hash)
         .bind(now())
         .bind(now())
-        .fetch_one(&app.db)
-        .await;
-    let Ok(row) = r else {
-        return err(StatusCode::CONFLICT, "Could not create administrator");
+        .fetch_one(&mut *tx)
+        .await
+    {
+        Ok(row) => row,
+        Err(e) => {
+            tracing::error!("could not create administrator: {e}");
+            return err(StatusCode::CONFLICT, "Could not create administrator");
+        }
     };
-    let _ = sqlx::query("DELETE FROM setup_token")
-        .execute(&app.db)
-        .await;
+    let deleted = match sqlx::query("DELETE FROM setup_token WHERE id = 1")
+        .execute(&mut *tx)
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!("could not consume setup token: {e}");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
+        }
+    };
+    if deleted.rows_affected() != 1 {
+        return err(StatusCode::CONFLICT, "Setup token was already consumed");
+    }
+    if let Err(e) = tx.commit().await {
+        tracing::error!("could not commit administrator setup: {e}");
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
+    }
+    app.auth.success(&key);
     db::audit(
         &app.db,
         &req.username,
@@ -458,22 +548,35 @@ async fn setup(
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    create_session(&app, row.get(0), &ip, ua, is_https(&app, &headers))
+    create_session(&app, row.get(0), &ip, ua, is_https(&app, peer, &headers))
         .await
         .unwrap_or_else(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
 }
 
-async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    if let Some(t) = cookie_token(&headers) {
-        let _ = sqlx::query("DELETE FROM admin_sessions WHERE token_hash = ?")
+async fn logout(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let result = if let Some(t) = cookie_token(&headers) {
+        sqlx::query("DELETE FROM admin_sessions WHERE token_hash = ?")
             .bind(sha256_hex(t.as_bytes()))
             .execute(&app.db)
-            .await;
-    }
-    let mut r = Json(json!({"ok": true})).into_response();
+            .await
+            .map(|_| ())
+    } else {
+        Ok(())
+    };
+    let mut r = match result {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => {
+            tracing::error!("could not revoke admin session during logout: {e}");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "Could not revoke session")
+        }
+    };
     r.headers_mut().insert(
         header::SET_COOKIE,
-        session_cookie("", is_https(&app, &headers), 0),
+        session_cookie("", is_https(&app, peer, &headers), 0),
     );
     r
 }
@@ -491,12 +594,17 @@ async fn change_password(
     axum::Extension(s): axum::Extension<AdminSession>,
     Json(req): Json<PwChange>,
 ) -> Response {
-    let hash: Option<String> = sqlx::query_scalar("SELECT password_hash FROM admins WHERE id = ?")
+    let hash: Option<String> = match sqlx::query_scalar("SELECT password_hash FROM admins WHERE id = ?")
         .bind(s.admin_id)
         .fetch_optional(&app.db)
         .await
-        .ok()
-        .flatten();
+    {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!("could not read administrator password hash: {e}");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
+        }
+    };
     if !hash
         .map(|h| verify_password(&req.current, &h))
         .unwrap_or(false)
@@ -509,20 +617,42 @@ async fn change_password(
     let Ok(h) = hash_password(&req.new) else {
         return err(StatusCode::INTERNAL_SERVER_ERROR, "hash failed");
     };
-    let _ =
-        sqlx::query("UPDATE admins SET password_hash = ?, password_changed_at = ? WHERE id = ?")
-            .bind(h)
-            .bind(now())
-            .bind(s.admin_id)
-            .execute(&app.db)
-            .await;
-    // revoke all other sessions
-    if let Some(t) = cookie_token(&headers) {
-        let _ = sqlx::query("DELETE FROM admin_sessions WHERE admin_id = ? AND token_hash != ?")
-            .bind(s.admin_id)
-            .bind(sha256_hex(t.as_bytes()))
-            .execute(&app.db)
-            .await;
+    let Some(t) = cookie_token(&headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not authenticated");
+    };
+    let mut tx = match app.db.begin().await {
+        Ok(tx) => tx,
+        Err(e) => {
+            tracing::error!("could not start password-change transaction: {e}");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
+        }
+    };
+    let updated = sqlx::query("UPDATE admins SET password_hash = ?, password_changed_at = ? WHERE id = ?")
+        .bind(h)
+        .bind(now())
+        .bind(s.admin_id)
+        .execute(&mut *tx)
+        .await;
+    match updated {
+        Ok(r) if r.rows_affected() == 1 => {}
+        Ok(_) => return err(StatusCode::NOT_FOUND, "Administrator not found"),
+        Err(e) => {
+            tracing::error!("could not update administrator password: {e}");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
+        }
+    }
+    if let Err(e) = sqlx::query("DELETE FROM admin_sessions WHERE admin_id = ? AND token_hash != ?")
+        .bind(s.admin_id)
+        .bind(sha256_hex(t.as_bytes()))
+        .execute(&mut *tx)
+        .await
+    {
+        tracing::error!("could not revoke old administrator sessions: {e}");
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
+    }
+    if let Err(e) = tx.commit().await {
+        tracing::error!("could not commit password change: {e}");
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
     }
     db::audit(
         &app.db,
@@ -541,14 +671,21 @@ async fn revoke_others(
     headers: HeaderMap,
     axum::Extension(s): axum::Extension<AdminSession>,
 ) -> Response {
-    if let Some(t) = cookie_token(&headers) {
-        let _ = sqlx::query("DELETE FROM admin_sessions WHERE admin_id = ? AND token_hash != ?")
-            .bind(s.admin_id)
-            .bind(sha256_hex(t.as_bytes()))
-            .execute(&app.db)
-            .await;
+    let Some(t) = cookie_token(&headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not authenticated");
+    };
+    match sqlx::query("DELETE FROM admin_sessions WHERE admin_id = ? AND token_hash != ?")
+        .bind(s.admin_id)
+        .bind(sha256_hex(t.as_bytes()))
+        .execute(&app.db)
+        .await
+    {
+        Ok(_) => Json(json!({"ok": true})).into_response(),
+        Err(e) => {
+            tracing::error!("could not revoke administrator sessions: {e}");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
+        }
     }
-    Json(json!({"ok": true})).into_response()
 }
 
 // ------------------------------------------------------------------ data endpoints
@@ -568,41 +705,46 @@ fn rss_bytes() -> u64 {
 async fn overview(State(app): State<Arc<App>>) -> Response {
     let c = &app.metrics.c;
     let s = app.settings();
-    let dev_total: i64 = sqlx::query_scalar("SELECT COUNT(DISTINCT device_id) FROM devices")
-        .fetch_one(&app.db)
-        .await
-        .unwrap_or(0);
-    let dev_24h: i64 =
-        sqlx::query_scalar("SELECT COUNT(DISTINCT device_id) FROM devices WHERE last_seen > ?")
-            .bind(now() - 86400)
-            .fetch_one(&app.db)
-            .await
-            .unwrap_or(0);
-    let partnerships: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices")
-        .fetch_one(&app.db)
-        .await
-        .unwrap_or(0);
-    let users_total: i64 = sqlx::query_scalar("SELECT COUNT(DISTINCT username) FROM devices")
-        .fetch_one(&app.db)
-        .await
-        .unwrap_or(0);
-    let wipes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE wipe_status IN (2, 4)")
-        .fetch_one(&app.db)
-        .await
-        .unwrap_or(0);
-    let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE approved = 0")
-        .fetch_one(&app.db)
-        .await
-        .unwrap_or(0);
-    let mut types: Vec<(String, i64)> = sqlx::query(
+    let counts = sqlx::query(
+        "SELECT COUNT(DISTINCT device_id),
+                COUNT(DISTINCT CASE WHEN last_seen > ? THEN device_id END),
+                COUNT(*), COUNT(DISTINCT username),
+                COALESCE(SUM(CASE WHEN wipe_status IN (2, 4) THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN approved = 0 THEN 1 ELSE 0 END), 0)
+         FROM devices",
+    )
+    .bind(now() - 86400)
+    .fetch_one(&app.db)
+    .await;
+    let counts = match counts {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!("could not read overview counts: {e}");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
+        }
+    };
+    let dev_total: i64 = counts.get(0);
+    let dev_24h: i64 = counts.get(1);
+    let partnerships: i64 = counts.get(2);
+    let users_total: i64 = counts.get(3);
+    let wipes: i64 = counts.get(4);
+    let pending: i64 = counts.get(5);
+    let rows = match sqlx::query(
         "SELECT device_type, COUNT(DISTINCT device_id) FROM devices GROUP BY device_type ORDER BY 2 DESC LIMIT 8",
     )
     .fetch_all(&app.db)
     .await
-    .unwrap_or_default()
-    .into_iter()
-    .map(|r| (r.get(0), r.get(1)))
-    .collect();
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::error!("could not read device types: {e}");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
+        }
+    };
+    let mut types: Vec<(String, i64)> = rows
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
     types.retain(|(t, _)| !t.is_empty());
     let mut cmds: Vec<(String, crate::metrics::CmdStat)> =
         app.metrics.commands().into_iter().collect();
@@ -663,13 +805,19 @@ async fn hourly(State(app): State<Arc<App>>, Query(q): Query<MinQ>) -> Response 
     // flush first so the current hour is visible
     app.metrics.flush_hour(&app.db).await;
     let hours = q.hours.unwrap_or(168).clamp(1, 24 * 90);
-    let rows = sqlx::query(
+    let rows = match sqlx::query(
         "SELECT hour, requests, errors, auth_failures, bytes_in, bytes_out, items_out, items_in, mails_sent, total_ms, commands FROM stats_hourly WHERE hour >= ? ORDER BY hour",
     )
     .bind(now() - hours * 3600)
     .fetch_all(&app.db)
     .await
-    .unwrap_or_default();
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::error!("could not read hourly metrics: {e}");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
+        }
+    };
     let v: Vec<Value> = rows
         .into_iter()
         .map(|r| {
@@ -752,10 +900,15 @@ async fn devices(State(app): State<Arc<App>>) -> Response {
 }
 
 async fn device_detail(State(app): State<Arc<App>>, Path(id): Path<i64>) -> Response {
-    let Ok(Some(d)) = db::device_by_id(&app.db, id).await else {
-        return err(StatusCode::NOT_FOUND, "device not found");
+    let d = match db::device_by_id(&app.db, id).await {
+        Ok(Some(d)) => d,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "device not found"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
-    let folders = db::folder_stats(&app.db, id).await.unwrap_or_default();
+    let folders = match db::folder_stats(&app.db, id).await {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
     let recent: Vec<_> = app
         .metrics
         .recent(500)
@@ -789,8 +942,10 @@ async fn device_action(
     Path((id, action)): Path<(i64, String)>,
     body: Option<Json<ActionBody>>,
 ) -> Response {
-    let Ok(Some(d)) = db::device_by_id(&app.db, id).await else {
-        return err(StatusCode::NOT_FOUND, "device not found");
+    let d = match db::device_by_id(&app.db, id).await {
+        Ok(Some(d)) => d,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "device not found"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
     let ip = peer_ip(&app, peer, &headers);
     let key = format!("{}\u{0}{}", d.device_id, d.username);
@@ -883,8 +1038,11 @@ async fn users(State(app): State<Arc<App>>) -> Response {
          FROM devices d GROUP BY d.username ORDER BY MAX(d.last_seen) DESC",
     )
     .fetch_all(&app.db)
-    .await
-    .unwrap_or_default();
+    .await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
     let s = app.settings();
     let pings = app.metrics.pings();
     let v: Vec<Value> = rows
@@ -919,8 +1077,15 @@ async fn put_settings(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     axum::Extension(s): axum::Extension<AdminSession>,
-    Json(v): Json<Value>,
+    Json(mut v): Json<Value>,
 ) -> Response {
+    let expected_revision = match v.as_object_mut().and_then(|o| o.remove("_revision")) {
+        Some(r) => match r.as_i64() {
+            Some(rev) if rev >= 0 => Some(rev),
+            _ => return err(StatusCode::BAD_REQUEST, "_revision must be a non-negative integer"),
+        },
+        None => None,
+    };
     let cur = app.settings();
     let new = match cur.merge_update(v) {
         Ok(n) => n,
@@ -937,8 +1102,12 @@ async fn put_settings(
             }
         }
     }
-    match app.update_settings(new).await {
-        Ok(rev) => {
+    let saved = match expected_revision {
+        Some(rev) => app.update_settings_if_revision(new, rev).await,
+        None => app.update_settings(new).await.map(Some),
+    };
+    match saved {
+        Ok(Some(rev)) => {
             db::audit(
                 &app.db,
                 &s.username,
@@ -951,6 +1120,10 @@ async fn put_settings(
             tracing::info!(admin = %s.username, sections = %changed.join(","), "settings updated (revision {rev})");
             Json(json!({"ok": true, "revision": rev})).into_response()
         }
+        Ok(None) => err(
+            StatusCode::CONFLICT,
+            "Settings changed in another session. Reload the page and apply your changes again.",
+        ),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
@@ -1042,7 +1215,10 @@ async fn logs(State(app): State<Arc<App>>, Query(q): Query<LogQ>) -> Response {
 }
 
 async fn audit(State(app): State<Arc<App>>) -> Response {
-    Json(db::audit_list(&app.db, 500).await.unwrap_or_default()).into_response()
+    match db::audit_list(&app.db, 500).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
 }
 
 async fn lockouts(State(app): State<Arc<App>>) -> Response {
@@ -1178,7 +1354,7 @@ async fn prometheus(State(app): State<Arc<App>>, headers: HeaderMap) -> Response
 // ------------------------------------------------------------------ CLI helpers
 
 pub async fn cli_setup_token(app: &App) -> anyhow::Result<String> {
-    if admin_count(app).await > 0 {
+    if admin_count(app).await? > 0 {
         anyhow::bail!("an administrator already exists; use `admin reset-password` instead");
     }
     let token = util::random_token(32);
@@ -1191,7 +1367,7 @@ pub async fn cli_setup_token(app: &App) -> anyhow::Result<String> {
 }
 
 pub async fn cli_init(app: &App, username: &str, password: &str) -> anyhow::Result<()> {
-    if admin_count(app).await > 0 {
+    if admin_count(app).await? > 0 {
         anyhow::bail!("an administrator already exists");
     }
     if !valid_admin_name(username) {

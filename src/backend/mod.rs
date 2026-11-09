@@ -8,7 +8,7 @@ pub mod mime;
 pub mod smtp;
 pub mod tz;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -550,28 +550,18 @@ impl Session {
             Kind::Mail => {
                 let c = self.imap().await?;
                 let uv = c.select(folder.path()).await?;
-                let infos = if let Some(since) = since {
-                    let uids = c
-                        .uid_search(&format!("UNDELETED SINCE {}", since.format("%d-%b-%Y")))
-                        .await?;
-                    if uids.is_empty() {
-                        vec![]
-                    } else {
-                        let mut all = Vec::new();
-                        for chunk in uids.chunks(5000) {
-                            all.extend(c.uid_fetch_flags(&uid_set(chunk)).await?);
-                        }
-                        all
-                    }
+                let query = since
+                    .map(|since| format!("UNDELETED SINCE {}", since.format("%d-%b-%Y")))
+                    .unwrap_or_else(|| "UNDELETED".to_string());
+                let uids = c.uid_search(&query).await?;
+                let infos = if uids.is_empty() {
+                    vec![]
                 } else {
-                    c.uid_fetch_flags("1:*").await.or_else(|e| {
-                        // empty mailbox: some servers answer BAD/NO for 1:*
-                        if e.to_string().contains("IMAP") {
-                            Ok(vec![])
-                        } else {
-                            Err(e)
-                        }
-                    })?
+                    let mut all = Vec::new();
+                    for chunk in uids.chunks(5000) {
+                        all.extend(c.uid_fetch_flags(&uid_set(chunk)).await?);
+                    }
+                    all
                 };
                 let items = infos
                     .into_iter()
@@ -728,10 +718,9 @@ impl Session {
                 .await?;
         }
         let info = c.uid_fetch_flags(&uid.to_string()).await?;
-        Ok(info
-            .first()
+        info.first()
             .map(|i| mail_fingerprint(&i.flags))
-            .unwrap_or_default())
+            .ok_or_else(|| anyhow!("message not found"))
     }
 
     pub async fn mail_add_flag(&mut self, mailbox: &str, uid: u32, flag: &str) -> Result<()> {
@@ -772,14 +761,79 @@ impl Session {
     ) -> Result<Option<u32>> {
         let c = self.imap().await?;
         c.select(src.path()).await?;
+
+        // Without UIDPLUS the server normally cannot tell us the destination UID.
+        // Capture enough information before the move to identify the copied message
+        // without guessing that the newest UID belongs to us (concurrent delivery can
+        // otherwise make MoveItems return the ID of an unrelated message).
+        let need_fallback = !c.has_cap("UIDPLUS");
+        let source_body = if need_fallback {
+            Some(
+                c.uid_fetch_full(&uid.to_string())
+                    .await?
+                    .into_iter()
+                    .next()
+                    .map(|m| m.body)
+                    .ok_or_else(|| anyhow!("message not found"))?,
+            )
+        } else {
+            None
+        };
+        let before: HashSet<u32> = if need_fallback {
+            c.select(dst.path()).await?;
+            let set = c.uid_search("ALL").await?.into_iter().collect();
+            c.select(src.path()).await?;
+            set
+        } else {
+            HashSet::new()
+        };
+
         let new_uid = c.uid_move(uid, dst.path()).await?;
         if new_uid.is_some() {
             return Ok(new_uid);
         }
-        // no UIDPLUS: newest message in destination
+        if !need_fallback {
+            tracing::warn!(uid, src = src.path(), dst = dst.path(), "IMAP server omitted COPYUID despite UIDPLUS");
+            return Ok(None);
+        }
+
         c.select(dst.path()).await?;
-        let uids = c.uid_search("ALL").await?;
-        Ok(uids.last().copied())
+        let candidates: Vec<u32> = c
+            .uid_search("ALL")
+            .await?
+            .into_iter()
+            .filter(|u| !before.contains(u))
+            .collect();
+        if candidates.len() == 1 {
+            return Ok(candidates.first().copied());
+        }
+        if candidates.is_empty() {
+            tracing::warn!(uid, src = src.path(), dst = dst.path(), "moved message destination UID not found");
+            return Ok(None);
+        }
+
+        let source_body = source_body.expect("captured for no-UIDPLUS fallback");
+        let mut exact = Vec::new();
+        for chunk in candidates.chunks(500) {
+            for m in c.uid_fetch_full(&uid_set(chunk)).await? {
+                if m.body == source_body {
+                    exact.push(m.uid);
+                }
+            }
+        }
+        if exact.len() == 1 {
+            Ok(exact.first().copied())
+        } else {
+            tracing::warn!(
+                uid,
+                src = src.path(),
+                dst = dst.path(),
+                candidates = candidates.len(),
+                matches = exact.len(),
+                "moved message destination UID is ambiguous"
+            );
+            Ok(None)
+        }
     }
 
     pub async fn mail_append(

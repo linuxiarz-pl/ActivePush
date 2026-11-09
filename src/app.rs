@@ -38,6 +38,7 @@ pub struct App {
     pub started: Instant,
     pub started_ts: i64,
     http: Mutex<(i64, Option<reqwest::Client>, Option<reqwest::Client>)>,
+    settings_apply: Mutex<()>,
     /// Random per-process key for HMACs (credential cache keys).
     pub secret: [u8; 32],
     loops: Mutex<std::collections::HashMap<String, (u32, i64)>>,
@@ -71,9 +72,9 @@ impl App {
     pub async fn new(boot: Boot, logs: Arc<LogRing>) -> anyhow::Result<Arc<App>> {
         let db = db::open(&boot.data_dir).await?;
         let (settings, rev) = db::load_settings(&db).await?;
-        if let Err(e) = settings.validate() {
-            tracing::warn!("stored settings do not validate ({e}); running with them anyway");
-        }
+        settings
+            .validate()
+            .map_err(|e| anyhow::anyhow!("stored settings do not validate: {e}"))?;
         logs.set_cap(settings.logging.ring_size);
         let mut secret = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut secret);
@@ -89,6 +90,7 @@ impl App {
             started: Instant::now(),
             started_ts: crate::util::now(),
             http: Mutex::new((-1, None, None)),
+            settings_apply: Mutex::new(()),
             secret,
             loops: Mutex::new(std::collections::HashMap::new()),
             shutdown: tokio_util::sync::CancellationToken::new(),
@@ -101,15 +103,37 @@ impl App {
         self.settings.load_full()
     }
 
-    pub async fn update_settings(&self, s: Settings) -> anyhow::Result<i64> {
-        let rev = db::save_settings(&self.db, &s).await?;
+    fn apply_settings(&self, s: Settings, rev: i64) {
+        let _guard = self.settings_apply.lock().unwrap();
+        let current = self.settings_rev.load(Ordering::SeqCst);
+        if rev <= current {
+            tracing::debug!(revision = rev, current, "skipping stale settings apply");
+            return;
+        }
         self.logs.set_cap(s.logging.ring_size);
         self.settings.store(Arc::new(s));
         self.settings_rev.store(rev, Ordering::SeqCst);
         // backend endpoints may have changed
         self.pool.clear();
         self.auth.clear_cache();
+    }
+
+    pub async fn update_settings(&self, s: Settings) -> anyhow::Result<i64> {
+        let rev = db::save_settings(&self.db, &s).await?;
+        self.apply_settings(s, rev);
         Ok(rev)
+    }
+
+    pub async fn update_settings_if_revision(
+        &self,
+        s: Settings,
+        expected_revision: i64,
+    ) -> anyhow::Result<Option<i64>> {
+        let Some(rev) = db::save_settings_if_revision(&self.db, &s, expected_revision).await? else {
+            return Ok(None);
+        };
+        self.apply_settings(s, rev);
+        Ok(Some(rev))
     }
 
     fn http_clients(&self, s: &Settings) -> (Option<reqwest::Client>, Option<reqwest::Client>) {
@@ -157,7 +181,7 @@ impl App {
         let mut g = self.loops.lock().unwrap();
         g.retain(|_, (_, t)| *t > now - 3600);
         let e = g.entry(key.to_string()).or_insert((0, now));
-        e.0 += 1;
+        e.0 = e.0.saturating_add(1);
         e.1 = now;
         e.0
     }

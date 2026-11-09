@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.1.11 - 2026-11-09
+
+- Protocol/state correctness: Provision phase 2 now requires the temporary key actually issued in phase 1; account-only
+  wipe acknowledgements keep the correct state. Sync no longer removes state after a failed backend delete, masks Fetch
+  backend failures as missing items, or treats malformed client values as wrapped `u8` values.
+- IMAP safety: transient listing failures no longer look like an empty mailbox; non-UIDPLUS deletes avoid unsafe global
+  `EXPUNGE`; MoveItems no longer guesses the newest destination UID under concurrent delivery and uses pre/post state plus
+  exact-message matching when needed.
+- ItemOperations and parsers: empty/ranged attachments and multipart offsets are bounds checked; backend attachment errors
+  are distinguished from not-found; Unicode in skipped HTML/script content, malformed birthdays and date-only iCalendar
+  values can no longer trigger byte-boundary panics.
+- Folder operations now reject system-only folder types, invalid parents, cycles and duplicate sibling names. Unsupported
+  legacy collection commands are no longer advertised to clients.
+- Policies/configuration: policy names, references, assignments and numeric ranges are validated; invalid stored settings
+  fail clearly at startup instead of allowing later request-time panics. Concurrent settings writes use revision checks and
+  in-process application is serialized so an older save cannot overwrite a newer live configuration.
+- Administration/database: password changes, session revocation, setup, device/state mutations and panel queries propagate
+  SQLite failures instead of reporting false success/empty results. Setup/admin creation is transactional and settings saves
+  detect stale browser sessions.
+- Proxy/security: forwarded scheme/host values are trusted only from configured proxies; Autodiscover rechecks the resolved
+  mailbox domain after authentication and records actual request/response sizes.
+- Reliability: Ping retains the last known signature across transient backend errors; DAV response-body failures propagate;
+  GAL and SmartReply/SmartForward no longer silently turn backend failures into empty/simplified operations.
+- Metrics and limits use saturating/checked arithmetic where counters, retention windows or request sizes could overflow;
+  hourly metric events are attributed to their actual hour and failed SQLite flushes are retained for retry.
+- Panel navigation aborts stale requests from the previous page and periodic polling is single-flight, preventing late
+  responses from mutating a newly opened view; logout reports server-side revocation failures instead of silently ignoring them.
+
+## 0.1.10 - 2026-11-09
+
+- Devices: on narrow phone screens, the dense desktop table now becomes a readable card-style list instead of
+  squeezing columns until mailbox addresses wrap vertically. Mailbox buttons use the available width and keep
+  device, OS, ActiveSync version, last-seen, IP, request count and state legible without horizontal scrolling.
+
 ## 0.1.9 - 2026-11-09
 
 - Administration panel: mobile/Safari usability pass. Logs now wrap and remain readable, the top user controls and

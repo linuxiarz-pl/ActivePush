@@ -20,11 +20,7 @@ async fn load_attachment(ctx: &mut Ctx, fref: &str) -> Result<(String, String, V
     if folder.kind() != Kind::Mail {
         return Err(anyhow!("not found"));
     }
-    let m = ctx
-        .sess
-        .fetch_mail(folder.path(), uid)
-        .await
-        .map_err(|_| anyhow!("not found"))?;
+    let m = ctx.sess.fetch_mail(folder.path(), uid).await?;
     email::attachment(&m.body, idx).ok_or_else(|| anyhow!("not found"))
 }
 
@@ -33,11 +29,12 @@ fn attachments_allowed(ctx: &Ctx) -> bool {
 }
 
 fn max_att(ctx: &Ctx) -> usize {
-    let mut m = (ctx.s.sync.max_attachment_mb * 1024 * 1024) as usize;
+    let bytes = ctx.s.sync.max_attachment_mb.saturating_mul(1024 * 1024);
+    let mut m = bytes.min(usize::MAX as u64) as usize;
     if ctx.s.provisioning.enabled {
         let p = ctx.s.policy_for(ctx.user()).maxattsize;
-        if p > 0 {
-            m = m.min(p as usize);
+        if p >= 0 {
+            m = m.min((p as u64).min(usize::MAX as u64) as usize);
         }
     }
     m
@@ -58,19 +55,27 @@ pub async fn get_attachment(ctx: &mut Ctx) -> Result<Reply> {
         }
         Err(e) => {
             ctx.status = format!("attachment: {e}");
-            Ok(Reply::Status(axum::http::StatusCode::NOT_FOUND))
+            let msg = e.to_string().to_ascii_lowercase();
+            if msg.contains("invalid file reference") || msg.contains("not found") {
+                Ok(Reply::Status(axum::http::StatusCode::NOT_FOUND))
+            } else {
+                Err(e)
+            }
         }
     }
 }
 
 fn parse_range(r: &str, total: usize) -> Option<(usize, usize)> {
+    if total == 0 {
+        return None;
+    }
     let (a, b) = r.split_once('-')?;
     let a: usize = a.trim().parse().ok()?;
     let b: usize = b.trim().parse().ok()?;
-    if a > b || a >= total.max(1) {
+    if a > b || a >= total {
         return None;
     }
-    Some((a, b.min(total.saturating_sub(1))))
+    Some((a, b.min(total - 1)))
 }
 
 pub async fn item_operations(ctx: &mut Ctx, req: Option<Element>) -> Result<Reply> {
@@ -114,7 +119,7 @@ pub async fn item_operations(ctx: &mut Ctx, req: Option<Element>) -> Result<Repl
                                         &data[a..=b.min(total.saturating_sub(1))],
                                         Some(format!("{a}-{b}")),
                                     ),
-                                    None if range.is_some() && total > 0 => {
+                                    None if range.is_some() => {
                                         f.push_text("ItemOperations:Status", "8");
                                         f.push_text("AirSyncBase:FileReference", fref);
                                         response.push(f);
@@ -144,14 +149,15 @@ pub async fn item_operations(ctx: &mut Ctx, req: Option<Element>) -> Result<Repl
                         }
                         Err(e) => {
                             tracing::info!(user = %ctx.user(), "attachment fetch failed: {e:#}");
-                            f.push_text(
-                                "ItemOperations:Status",
-                                if e.to_string().contains("invalid") {
-                                    "15"
-                                } else {
-                                    "6"
-                                },
-                            );
+                            let msg = e.to_string().to_ascii_lowercase();
+                            let status = if msg.contains("invalid file reference") {
+                                "15"
+                            } else if msg.contains("not found") {
+                                "6"
+                            } else {
+                                "3"
+                            };
+                            f.push_text("ItemOperations:Status", status);
                             f.push_text("AirSyncBase:FileReference", fref);
                         }
                     }
@@ -262,13 +268,29 @@ pub async fn item_operations(ctx: &mut Ctx, req: Option<Element>) -> Result<Repl
         let mut all = vec![wb];
         all.extend(parts);
         let n = all.len();
-        let mut body = Vec::new();
-        body.extend_from_slice(&(n as i32).to_le_bytes());
-        let mut offset = 4 + n * 8;
+        let n_i32 = i32::try_from(n).map_err(|_| anyhow!("too many multipart parts"))?;
+        let header_len = n
+            .checked_mul(8)
+            .and_then(|v| v.checked_add(4))
+            .ok_or_else(|| anyhow!("multipart response too large"))?;
+        let total_len = all.iter().try_fold(header_len, |acc, p| {
+            acc.checked_add(p.len())
+                .ok_or_else(|| anyhow!("multipart response too large"))
+        })?;
+        if total_len > i32::MAX as usize {
+            return Err(anyhow!("multipart response too large"));
+        }
+        let mut body = Vec::with_capacity(total_len);
+        body.extend_from_slice(&n_i32.to_le_bytes());
+        let mut offset = header_len;
         for p in &all {
-            body.extend_from_slice(&(offset as i32).to_le_bytes());
-            body.extend_from_slice(&(p.len() as i32).to_le_bytes());
-            offset += p.len();
+            let off = i32::try_from(offset).map_err(|_| anyhow!("multipart response too large"))?;
+            let len = i32::try_from(p.len()).map_err(|_| anyhow!("multipart part too large"))?;
+            body.extend_from_slice(&off.to_le_bytes());
+            body.extend_from_slice(&len.to_le_bytes());
+            offset = offset
+                .checked_add(p.len())
+                .ok_or_else(|| anyhow!("multipart response too large"))?;
         }
         for p in all {
             body.extend_from_slice(&p);

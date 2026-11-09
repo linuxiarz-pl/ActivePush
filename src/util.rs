@@ -137,7 +137,7 @@ pub fn html_to_text(html: &str) -> String {
                 skip_until = None;
                 i += end.len();
             } else {
-                i += 1;
+                i += html[i..].chars().next().map(char::len_utf8).unwrap_or(1);
             }
             continue;
         }
@@ -247,6 +247,11 @@ pub fn format_ts(ts: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn html_to_text_skips_unicode_script_safely() {
+        assert_eq!(html_to_text("<p>A</p><script>const x='zażółć';</script><p>B</p>"), "A\nB");
+    }
 
     #[test]
     fn cidr() {

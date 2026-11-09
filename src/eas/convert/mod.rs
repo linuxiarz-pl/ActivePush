@@ -35,21 +35,25 @@ pub struct Options {
 }
 
 impl Options {
+    fn u8_value(v: Option<u32>) -> Option<u8> {
+        v.and_then(|n| u8::try_from(n).ok())
+    }
+
     pub fn parse(opts: &Element) -> Options {
         let mut o = Options::default();
         for bp in opts.children_named("AirSyncBase:BodyPreference") {
             o.prefs.push(BodyPref {
-                typ: bp.child_u32("AirSyncBase:Type").unwrap_or(1) as u8,
+                typ: Self::u8_value(bp.child_u32("AirSyncBase:Type")).unwrap_or(1),
                 trunc: bp.child_u32("AirSyncBase:TruncationSize"),
                 all_or_none: bp.child_u32("AirSyncBase:AllOrNone").unwrap_or(0) == 1,
                 preview: bp.child_u32("AirSyncBase:Preview"),
             });
         }
-        o.mime_support = opts.child_u32("AirSync:MIMESupport").unwrap_or(0) as u8;
-        o.legacy_trunc = opts.child_u32("AirSync:Truncation").map(|v| v as u8);
-        o.mime_trunc = opts.child_u32("AirSync:MIMETruncation").map(|v| v as u8);
-        o.filter_type = opts.child_u32("AirSync:FilterType").unwrap_or(0) as u8;
-        o.conflict = opts.child_u32("AirSync:Conflict").map(|v| v as u8);
+        o.mime_support = Self::u8_value(opts.child_u32("AirSync:MIMESupport")).unwrap_or(0);
+        o.legacy_trunc = Self::u8_value(opts.child_u32("AirSync:Truncation"));
+        o.mime_trunc = Self::u8_value(opts.child_u32("AirSync:MIMETruncation"));
+        o.filter_type = Self::u8_value(opts.child_u32("AirSync:FilterType")).unwrap_or(0);
+        o.conflict = Self::u8_value(opts.child_u32("AirSync:Conflict"));
         o.max_items = opts.child_u32("AirSync:MaxItems");
         o
     }

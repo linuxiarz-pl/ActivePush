@@ -187,26 +187,24 @@ pub async fn provision(ctx: &mut Ctx, req: Option<Element>) -> Result<Reply> {
     }
 
     // ---- remote wipe acknowledgement
-    if let Some(rw) = req
+    let wipe_ack = req
         .child("Provision:RemoteWipe")
-        .or_else(|| req.child("Provision:AccountOnlyRemoteWipe"))
-    {
+        .map(|rw| (rw, false))
+        .or_else(|| req.child("Provision:AccountOnlyRemoteWipe").map(|rw| (rw, true)));
+    if let Some((rw, account_only)) = wipe_ack {
         let st = rw.child_u32("Provision:Status").unwrap_or(0);
-        tracing::warn!(user = %ctx.user(), device = %ctx.req.device_id, status = st, "device acknowledged remote wipe");
-        db::device_wipe_done(
-            &ctx.app.db,
-            ctx.dev.id,
-            if st == 1 {
-                db::WIPE_WIPED
-            } else {
-                db::WIPE_REQUESTED
-            },
-        )
-        .await?;
+        tracing::warn!(user = %ctx.user(), device = %ctx.req.device_id, status = st, account_only, "device acknowledged remote wipe");
+        let status = match (account_only, st == 1) {
+            (false, true) => db::WIPE_WIPED,
+            (false, false) => db::WIPE_REQUESTED,
+            (true, true) => db::WIPE_ACCOUNT_WIPED,
+            (true, false) => db::WIPE_ACCOUNT_REQUESTED,
+        };
+        db::device_wipe_done(&ctx.app.db, ctx.dev.id, status).await?;
         db::audit(
             &ctx.app.db,
             ctx.user(),
-            "wipe_ack",
+            if account_only { "account_wipe_ack" } else { "wipe_ack" },
             &ctx.req.device_id,
             &ctx.ip,
             &format!("status {st}"),
@@ -215,7 +213,13 @@ pub async fn provision(ctx: &mut Ctx, req: Option<Element>) -> Result<Reply> {
         return Ok(Reply::Wbxml(resp));
     }
 
-    let wipe = matches!(ctx.dev.wipe_status, db::WIPE_PENDING | db::WIPE_REQUESTED);
+    let wipe = match ctx.dev.wipe_status {
+        db::WIPE_PENDING | db::WIPE_REQUESTED => Some(("Provision:RemoteWipe", db::WIPE_REQUESTED, false)),
+        db::WIPE_ACCOUNT_PENDING | db::WIPE_ACCOUNT_REQUESTED => {
+            Some(("Provision:AccountOnlyRemoteWipe", db::WIPE_ACCOUNT_REQUESTED, true))
+        }
+        _ => None,
+    };
 
     if let Some(pol) = req.path(&["Provision:Policies", "Provision:Policy"]) {
         let ptype = pol.child_text("Provision:PolicyType").unwrap_or_default();
@@ -266,9 +270,10 @@ pub async fn provision(ctx: &mut Ctx, req: Option<Element>) -> Result<Reply> {
             Some(key) => {
                 // phase 2: acknowledgement
                 let client_status = pol.child_u32("Provision:Status").unwrap_or(1);
-                let ok_key = key == ctx.dev.policy_temp_key as u32
-                    || key == ctx.dev.policy_key as u32
-                    || ctx.dev.policy_temp_key == 0;
+                // Phase 2 must acknowledge the temporary key issued in phase 1.
+                // Accepting an arbitrary/current key when no temporary key exists lets a
+                // client skip the policy delivery step.
+                let ok_key = ctx.dev.policy_temp_key > 0 && key == ctx.dev.policy_temp_key as u32;
                 if !ok_key {
                     pe.push_text("Provision:Status", "5");
                 } else if client_status == 1 || (client_status == 2 && ctx.s.provisioning.loose) {
@@ -320,27 +325,31 @@ pub async fn provision(ctx: &mut Ctx, req: Option<Element>) -> Result<Reply> {
         resp.push(Element::new("Provision:Policies").with(pe));
     }
 
-    if wipe {
-        resp.push(Element::new("Provision:RemoteWipe"));
+    if let Some((tag, requested_status, account_only)) = wipe {
+        resp.push(Element::new(tag));
         db::device_set_field(
             &ctx.app.db,
             ctx.dev.id,
             DeviceField::WipeStatus,
-            Some(db::WIPE_REQUESTED),
+            Some(requested_status),
             None,
         )
         .await?;
         db::audit(
             &ctx.app.db,
             "system",
-            "wipe_sent",
+            if account_only { "account_wipe_sent" } else { "wipe_sent" },
             &ctx.req.device_id,
             &ctx.ip,
             ctx.user(),
         )
         .await;
-        tracing::warn!(user = %ctx.user(), device = %ctx.req.device_id, "remote wipe command sent to device");
-        ctx.status = "remote wipe sent".into();
+        tracing::warn!(user = %ctx.user(), device = %ctx.req.device_id, account_only, "remote wipe command sent to device");
+        ctx.status = if account_only {
+            "account-only remote wipe sent".into()
+        } else {
+            "remote wipe sent".into()
+        };
     }
     Ok(Reply::Wbxml(resp))
 }

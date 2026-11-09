@@ -82,6 +82,26 @@ pub async fn save_settings(db: &Db, s: &Settings) -> Result<i64> {
     Ok(r.get(0))
 }
 
+/// Save settings only if the caller still has the expected revision.
+/// This prevents two panel sessions from silently overwriting each other.
+pub async fn save_settings_if_revision(
+    db: &Db,
+    s: &Settings,
+    expected_revision: i64,
+) -> Result<Option<i64>> {
+    let json = serde_json::to_string(s)?;
+    let r = sqlx::query(
+        "UPDATE settings SET json = ?, revision = revision + 1, updated_at = ?
+         WHERE id = 1 AND revision = ? RETURNING revision",
+    )
+    .bind(json)
+    .bind(now())
+    .bind(expected_revision)
+    .fetch_optional(db)
+    .await?;
+    Ok(r.map(|row| row.get(0)))
+}
+
 // ------------------------------------------------------------------ devices
 
 #[derive(Debug, Clone, FromRow, Serialize, Default)]
@@ -146,7 +166,7 @@ pub async fn device_get_or_create(
         return Ok((d, false));
     }
     let ts = now();
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT OR IGNORE INTO devices (device_id, username, device_type, user_agent, first_seen, last_seen, approved)
          VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
@@ -158,11 +178,13 @@ pub async fn device_get_or_create(
     .bind(ts)
     .bind(approved_default as i64)
     .execute(db)
-    .await?;
+    .await?
+    .rows_affected()
+        == 1;
     let d = device_get(db, device_id, username)
         .await?
         .context("device insert failed")?;
-    Ok((d, true))
+    Ok((d, inserted))
 }
 
 pub async fn device_get(db: &Db, device_id: &str, username: &str) -> Result<Option<Device>> {
@@ -283,7 +305,10 @@ pub async fn device_set_field(
         (None, Some(t)) => q.bind(t.to_string()),
         (None, None) => q.bind(Option::<String>::None),
     };
-    q.bind(id).execute(db).await?;
+    let r = q.bind(id).execute(db).await?;
+    if r.rows_affected() == 0 {
+        return Err(anyhow::anyhow!("device {id} not found"));
+    }
     Ok(())
 }
 
@@ -309,47 +334,61 @@ pub async fn device_request_wipe(db: &Db, id: i64, by: &str, account_only: bool)
     } else {
         WIPE_PENDING
     };
-    sqlx::query("UPDATE devices SET wipe_status = ?, wipe_requested_at = ?, wipe_requested_by = ?, wipe_completed_at = NULL WHERE id = ?")
+    let r = sqlx::query("UPDATE devices SET wipe_status = ?, wipe_requested_at = ?, wipe_requested_by = ?, wipe_completed_at = NULL WHERE id = ?")
         .bind(st)
         .bind(now())
         .bind(by)
         .bind(id)
         .execute(db)
         .await?;
+    if r.rows_affected() == 0 {
+        return Err(anyhow::anyhow!("device {id} not found"));
+    }
     Ok(())
 }
 
 pub async fn device_wipe_done(db: &Db, id: i64, status: i64) -> Result<()> {
-    sqlx::query("UPDATE devices SET wipe_status = ?, wipe_completed_at = ? WHERE id = ?")
+    let r = sqlx::query("UPDATE devices SET wipe_status = ?, wipe_completed_at = ? WHERE id = ?")
         .bind(status)
         .bind(now())
         .bind(id)
         .execute(db)
         .await?;
+    if r.rows_affected() == 0 {
+        return Err(anyhow::anyhow!("device {id} not found"));
+    }
     Ok(())
 }
 
 pub async fn device_delete(db: &Db, id: i64) -> Result<()> {
-    sqlx::query("DELETE FROM devices WHERE id = ?")
+    let r = sqlx::query("DELETE FROM devices WHERE id = ?")
         .bind(id)
         .execute(db)
         .await?;
+    if r.rows_affected() == 0 {
+        return Err(anyhow::anyhow!("device {id} not found"));
+    }
     Ok(())
 }
 
 pub async fn device_reset_states(db: &Db, id: i64) -> Result<()> {
+    let mut tx = db.begin().await?;
     sqlx::query("DELETE FROM sync_states WHERE device_rowid = ?")
         .bind(id)
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM folder_stats WHERE device_rowid = ?")
         .bind(id)
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
-    sqlx::query("UPDATE devices SET ping_folders = '', last_sync_request = '' WHERE id = ?")
+    let r = sqlx::query("UPDATE devices SET ping_folders = '', last_sync_request = '' WHERE id = ?")
         .bind(id)
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
+    if r.rows_affected() == 0 {
+        return Err(anyhow::anyhow!("device {id} not found"));
+    }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -416,7 +455,7 @@ pub async fn state_put(
     .bind(dev)
     .bind(collection)
     .bind(uuid)
-    .bind(counter - 1)
+    .bind(counter.saturating_sub(1))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -424,16 +463,18 @@ pub async fn state_put(
 }
 
 pub async fn state_delete_collection(db: &Db, dev: i64, collection: &str) -> Result<()> {
+    let mut tx = db.begin().await?;
     sqlx::query("DELETE FROM sync_states WHERE device_rowid = ? AND collection = ?")
         .bind(dev)
         .bind(collection)
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM folder_stats WHERE device_rowid = ? AND collection = ?")
         .bind(dev)
         .bind(collection)
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(())
 }
 

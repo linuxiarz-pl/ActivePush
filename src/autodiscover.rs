@@ -62,6 +62,22 @@ fn safe_host(h: &str) -> Option<&str> {
     .then_some(h)
 }
 
+fn request_host(peer: SocketAddr, headers: &HeaderMap, s: &crate::config::Settings) -> String {
+    let peer_ip = crate::util::normalize(peer.ip());
+    let trust_forwarded = crate::util::ip_in_any(&peer_ip, &s.security.trusted_proxies);
+    let forwarded = trust_forwarded
+        .then(|| headers.get("x-forwarded-host"))
+        .flatten()
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.split(',').next())
+        .map(str::trim)
+        .and_then(safe_host);
+    forwarded
+        .or_else(|| headers.get("host").and_then(|h| h.to_str().ok()).and_then(safe_host))
+        .unwrap_or("localhost")
+        .to_string()
+}
+
 /// Every attempt is logged and shown in the panel (Live), including the unauthenticated
 /// first request iOS sends and failures - this is what makes "my phone still asks for the
 /// server" debuggable.
@@ -86,16 +102,11 @@ pub async fn handler(
             .take(120)
             .collect::<String>()
     };
-    let host = if hdr("x-forwarded-host").is_empty() {
-        hdr("host")
-    } else {
-        hdr("x-forwarded-host")
-    };
+    let host = request_host(peer, &headers, &s);
     let ua = hdr("user-agent");
     let user = basic_auth(&headers, &s)
         .map(|(l, _)| l)
         .unwrap_or_else(|| "-".into());
-    let size = hdr("content-length").parse::<u64>().unwrap_or(0);
     // request headers for the trace (never credentials or cookies)
     let hdr_dump: Vec<String> = headers
         .iter()
@@ -190,8 +201,8 @@ pub async fn handler(
         http: code,
         status: format!("{status} ({host})"),
         ms: started.elapsed().as_millis() as u64,
-        bytes_in: size,
-        bytes_out: 0,
+        bytes_in: body_bytes.len() as u64,
+        bytes_out: rbytes.len() as u64,
         items_out: 0,
         items_in: 0,
     });
@@ -326,7 +337,7 @@ async fn inner(
                     s.security.auth_fail_window_secs,
                     s.security.lockout_secs,
                 );
-                app.auth.fail(&ip_key, m * 3, w, lo);
+                app.auth.fail(&ip_key, m.saturating_mul(3), w, lo);
                 app.auth.fail(&user_key, m, w, lo);
                 return unauthorized();
             }
@@ -335,6 +346,16 @@ async fn inner(
     if email.is_empty() || !email.contains('@') {
         email = crate::backend::primary_email(&s, &login);
     }
+    if !s.autodiscover.domains.is_empty() {
+        let Some((_, dom)) = email.rsplit_once('@') else {
+            return xml_response(StatusCode::OK, error_xml(600, "Invalid Request"));
+        };
+        let dom = crate::autodiag::normalize_domain(dom);
+        if !s.autodiscover.serves(&dom) {
+            tracing::info!(ip = %ip, domain = %dom, "autodiscover: final address domain not in the configured list");
+            return xml_response(StatusCode::OK, error_xml(600, "Invalid Request"));
+        }
+    }
     let configured = email
         .rsplit_once('@')
         .map(|(_, d)| s.autodiscover.url_for(d))
@@ -342,12 +363,7 @@ async fn inner(
     let url = if !configured.is_empty() {
         configured
     } else {
-        let host = headers
-            .get("x-forwarded-host")
-            .or_else(|| headers.get("host"))
-            .and_then(|h| h.to_str().ok())
-            .and_then(safe_host)
-            .unwrap_or("localhost");
+        let host = request_host(peer, &headers, &s);
         format!("https://{host}/Microsoft-Server-ActiveSync")
     };
     let display = email.clone();

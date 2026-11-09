@@ -132,6 +132,11 @@ fn assign_adrs(adrs: &[&Property]) -> (Vec<(&'static str, usize)>, Vec<usize>) {
 
 fn bday_to_eas(v: &str, dtz: &Tz) -> Option<String> {
     let v = v.trim();
+    // Date syntaxes handled below are ASCII-only. Reject malformed Unicode
+    // input before byte slicing so a broken vCard cannot panic the server.
+    if !v.is_ascii() {
+        return None;
+    }
     let d = if v.len() >= 10 && v.as_bytes()[4] == b'-' {
         NaiveDate::parse_from_str(&v[..10], "%Y-%m-%d").ok()
     } else if v.starts_with("--") {

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
-use tokio::sync::{broadcast, Notify};
+use tokio::sync::{broadcast, Mutex as AsyncMutex, Notify};
 
 use crate::db::Db;
 use crate::util::now;
@@ -96,7 +96,8 @@ pub struct Metrics {
     pub c: Counters,
     commands: Mutex<HashMap<String, CmdStat>>,
     minutes: Mutex<VecDeque<Bucket>>,
-    hour_acc: Mutex<(i64, Bucket, HashMap<String, u64>)>,
+    hour_acc: Mutex<HashMap<i64, (Bucket, HashMap<String, u64>)>>,
+    flush_lock: AsyncMutex<()>,
     active: Mutex<HashMap<u64, ActiveRequest>>,
     next_id: AtomicU64,
     recent: Mutex<VecDeque<Event>>,
@@ -119,7 +120,8 @@ impl Metrics {
             c: Counters::default(),
             commands: Mutex::new(HashMap::new()),
             minutes: Mutex::new(VecDeque::with_capacity(1441)),
-            hour_acc: Mutex::new((now() / 3600 * 3600, Bucket::default(), HashMap::new())),
+            hour_acc: Mutex::new(HashMap::new()),
+            flush_lock: AsyncMutex::new(()),
             active: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             recent: Mutex::new(VecDeque::with_capacity(501)),
@@ -204,19 +206,21 @@ impl Metrics {
             }
         });
         {
+            let hour = now() / 3600 * 3600;
             let mut h = self.hour_acc.lock().unwrap();
-            h.1.requests += 1;
+            let (b, cmds) = h.entry(hour).or_default();
+            b.requests += 1;
             if failed {
-                h.1.errors += 1;
+                b.errors += 1;
             }
-            h.1.bytes_in += ev.bytes_in;
-            h.1.bytes_out += ev.bytes_out;
-            h.1.items_out += ev.items_out;
-            h.1.items_in += ev.items_in;
+            b.bytes_in += ev.bytes_in;
+            b.bytes_out += ev.bytes_out;
+            b.items_out += ev.items_out;
+            b.items_in += ev.items_in;
             if !is_ping {
-                h.1.total_ms += ev.ms;
+                b.total_ms += ev.ms;
             }
-            *h.2.entry(ev.command.clone()).or_default() += 1;
+            *cmds.entry(ev.command.clone()).or_default() += 1;
         }
         {
             let mut r = self.recent.lock().unwrap();
@@ -231,13 +235,27 @@ impl Metrics {
     pub fn auth_failure(&self) {
         self.c.auth_failures.fetch_add(1, Ordering::Relaxed);
         self.with_bucket(|b| b.auth_failures += 1);
-        self.hour_acc.lock().unwrap().1.auth_failures += 1;
+        let hour = now() / 3600 * 3600;
+        self.hour_acc
+            .lock()
+            .unwrap()
+            .entry(hour)
+            .or_default()
+            .0
+            .auth_failures += 1;
     }
 
     pub fn mail_sent(&self) {
         self.c.mails_sent.fetch_add(1, Ordering::Relaxed);
         self.with_bucket(|b| b.mails_sent += 1);
-        self.hour_acc.lock().unwrap().1.mails_sent += 1;
+        let hour = now() / 3600 * 3600;
+        self.hour_acc
+            .lock()
+            .unwrap()
+            .entry(hour)
+            .or_default()
+            .0
+            .mails_sent += 1;
     }
 
     pub fn active(&self) -> Vec<ActiveRequest> {
@@ -327,55 +345,80 @@ impl Metrics {
 
     // ---------------------------------------------------------------- persistence
 
-    /// Flush the current hour accumulator into SQLite (called periodically).
+    /// Flush accumulated hourly metrics into SQLite. Failed writes are merged back
+    /// into memory so a transient database error does not lose statistics.
     pub async fn flush_hour(&self, db: &Db) {
-        let (hour, b, cmds) = {
+        let _flush = self.flush_lock.lock().await;
+        let sql_i64 = |v: u64| v.min(i64::MAX as u64) as i64;
+        let snapshots = {
             let mut h = self.hour_acc.lock().unwrap();
-            let cur_hour = now() / 3600 * 3600;
-            let snapshot = (h.0, std::mem::take(&mut h.1), std::mem::take(&mut h.2));
-            h.0 = cur_hour;
-            snapshot
+            std::mem::take(&mut *h)
         };
-        if b.requests == 0 && b.auth_failures == 0 && b.mails_sent == 0 {
-            return;
-        }
-        // merge command json
-        let existing: Option<String> =
-            sqlx::query_scalar("SELECT commands FROM stats_hourly WHERE hour = ?")
+        for (hour, (b, cmds)) in snapshots {
+            if b.requests == 0 && b.auth_failures == 0 && b.mails_sent == 0 {
+                continue;
+            }
+            let result: std::result::Result<(), sqlx::Error> = async {
+                let existing: Option<String> =
+                    sqlx::query_scalar("SELECT commands FROM stats_hourly WHERE hour = ?")
+                        .bind(hour)
+                        .fetch_optional(db)
+                        .await?;
+                let mut merged: HashMap<String, u64> = existing
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                for (k, v) in &cmds {
+                    let e = merged.entry(k.clone()).or_default();
+                    *e = e.saturating_add(*v);
+                }
+                sqlx::query(
+                    "INSERT INTO stats_hourly (hour, requests, errors, auth_failures, bytes_in, bytes_out, items_out, items_in, mails_sent, total_ms, commands)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     ON CONFLICT(hour) DO UPDATE SET requests = requests + excluded.requests, errors = errors + excluded.errors,
+                       auth_failures = auth_failures + excluded.auth_failures, bytes_in = bytes_in + excluded.bytes_in,
+                       bytes_out = bytes_out + excluded.bytes_out, items_out = items_out + excluded.items_out,
+                       items_in = items_in + excluded.items_in, mails_sent = mails_sent + excluded.mails_sent,
+                       total_ms = total_ms + excluded.total_ms, commands = excluded.commands",
+                )
                 .bind(hour)
-                .fetch_optional(db)
-                .await
-                .ok()
-                .flatten();
-        let mut merged: HashMap<String, u64> = existing
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        for (k, v) in cmds {
-            *merged.entry(k).or_default() += v;
+                .bind(sql_i64(b.requests))
+                .bind(sql_i64(b.errors))
+                .bind(sql_i64(b.auth_failures))
+                .bind(sql_i64(b.bytes_in))
+                .bind(sql_i64(b.bytes_out))
+                .bind(sql_i64(b.items_out))
+                .bind(sql_i64(b.items_in))
+                .bind(sql_i64(b.mails_sent))
+                .bind(sql_i64(b.total_ms))
+                .bind(serde_json::to_string(&merged).unwrap_or_default())
+                .execute(db)
+                .await?;
+                Ok(())
+            }
+            .await;
+
+            if let Err(e) = result {
+                tracing::warn!(hour, "could not persist hourly metrics: {e}");
+                let mut h = self.hour_acc.lock().unwrap();
+                let (dst, dst_cmds) = h.entry(hour).or_default();
+                dst.requests = dst.requests.saturating_add(b.requests);
+                dst.errors = dst.errors.saturating_add(b.errors);
+                dst.auth_failures = dst.auth_failures.saturating_add(b.auth_failures);
+                dst.items_out = dst.items_out.saturating_add(b.items_out);
+                dst.items_in = dst.items_in.saturating_add(b.items_in);
+                dst.bytes_in = dst.bytes_in.saturating_add(b.bytes_in);
+                dst.bytes_out = dst.bytes_out.saturating_add(b.bytes_out);
+                dst.total_ms = dst.total_ms.saturating_add(b.total_ms);
+                dst.pings = dst.pings.saturating_add(b.pings);
+                dst.mails_sent = dst.mails_sent.saturating_add(b.mails_sent);
+                for (k, v) in cmds {
+                    let e = dst_cmds.entry(k).or_default();
+                    *e = e.saturating_add(v);
+                }
+            }
         }
-        let _ = sqlx::query(
-            "INSERT INTO stats_hourly (hour, requests, errors, auth_failures, bytes_in, bytes_out, items_out, items_in, mails_sent, total_ms, commands)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(hour) DO UPDATE SET requests = requests + excluded.requests, errors = errors + excluded.errors,
-               auth_failures = auth_failures + excluded.auth_failures, bytes_in = bytes_in + excluded.bytes_in,
-               bytes_out = bytes_out + excluded.bytes_out, items_out = items_out + excluded.items_out,
-               items_in = items_in + excluded.items_in, mails_sent = mails_sent + excluded.mails_sent,
-               total_ms = total_ms + excluded.total_ms, commands = excluded.commands",
-        )
-        .bind(hour)
-        .bind(b.requests as i64)
-        .bind(b.errors as i64)
-        .bind(b.auth_failures as i64)
-        .bind(b.bytes_in as i64)
-        .bind(b.bytes_out as i64)
-        .bind(b.items_out as i64)
-        .bind(b.items_in as i64)
-        .bind(b.mails_sent as i64)
-        .bind(b.total_ms as i64)
-        .bind(serde_json::to_string(&merged).unwrap_or_default())
-        .execute(db)
-        .await;
     }
+
 }
 
 /// Simple sliding-window failure counter + lockout (per IP and per user).
@@ -414,15 +457,18 @@ impl AuthGuard {
         let mut f = self.fails.lock().unwrap();
         let q = f.entry(key.to_string()).or_default();
         q.push_back(t);
-        while q.front().map(|x| *x < t - window as i64).unwrap_or(false) {
+        let window = window.min(i64::MAX as u64) as i64;
+        let cutoff = t.saturating_sub(window);
+        while q.front().map(|x| *x < cutoff).unwrap_or(false) {
             q.pop_front();
         }
-        if max > 0 && q.len() as u32 >= max {
+        if max > 0 && q.len() >= max as usize {
             q.clear();
+            let lockout = lockout.min(i64::MAX as u64) as i64;
             self.locked
                 .lock()
                 .unwrap()
-                .insert(key.to_string(), t + lockout as i64);
+                .insert(key.to_string(), t.saturating_add(lockout));
             return true;
         }
         false
@@ -434,7 +480,7 @@ impl AuthGuard {
 
     pub fn cache_ok(&self, k: [u8; 32], ttl: u64) {
         if ttl > 0 {
-            self.ok_cache.lock().unwrap().insert(k, now() + ttl as i64);
+            self.ok_cache.lock().unwrap().insert(k, now().saturating_add(ttl.min(i64::MAX as u64) as i64));
         }
     }
 

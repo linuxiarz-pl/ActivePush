@@ -7,7 +7,7 @@ use sqlx::Row;
 
 use super::state::{self, HierarchyState, SyncKey, HIERARCHY};
 use super::{Ctx, Reply};
-use crate::backend::BFolder;
+use crate::backend::{BFolder, Kind, FT_USER_MAIL};
 use crate::db;
 use crate::wbxml::Element;
 
@@ -168,6 +168,26 @@ fn depth(st: &HierarchyState, sid: &str) -> usize {
     d
 }
 
+fn would_cycle(st: &HierarchyState, sid: &str, parent_sid: &str) -> bool {
+    if parent_sid == "0" {
+        return false;
+    }
+    let mut cur = parent_sid;
+    for _ in 0..=st.folders.len() {
+        if cur == sid {
+            return true;
+        }
+        let Some((parent, _, _)) = st.folders.get(cur) else {
+            return false;
+        };
+        if parent == "0" {
+            return false;
+        }
+        cur = parent;
+    }
+    true
+}
+
 pub async fn folder_change(ctx: &mut Ctx, req: Option<Element>) -> Result<Reply> {
     let cmd = ctx.req.cmd.clone();
     let root = format!("FolderHierarchy:{cmd}");
@@ -203,20 +223,38 @@ pub async fn folder_change(ctx: &mut Ctx, req: Option<Element>) -> Result<Reply>
     let res: Result<Element> = async {
         match cmd.as_str() {
             "FolderCreate" => {
-                if name.trim().is_empty() || name.len() > 256 {
+                let clean_name = name.trim();
+                if clean_name.is_empty() || clean_name.len() > 256 {
                     return Ok(Element::new(&root).with_text("FolderHierarchy:Status", "10"));
                 }
                 if st
                     .folders
                     .values()
-                    .any(|(p, n, _)| p == &parent_sid && n.eq_ignore_ascii_case(&name))
+                    .any(|(p, n, _)| p == &parent_sid && n.eq_ignore_ascii_case(clean_name))
                 {
                     return Ok(Element::new(&root).with_text("FolderHierarchy:Status", "2"));
                 }
-                let ftype: u8 = req.child_u32("FolderHierarchy:Type").unwrap_or(12) as u8;
+                let ftype = match req.child_u32("FolderHierarchy:Type") {
+                    None => FT_USER_MAIL,
+                    Some(v) => match u8::try_from(v) {
+                        Ok(v @ 12..=15) => v,
+                        _ => {
+                            return Ok(Element::new(&root)
+                                .with_text("FolderHierarchy:Status", "10"));
+                        }
+                    },
+                };
+                let kind = Kind::from_type(ftype);
+                let parent_ok = match kind {
+                    Kind::Mail => parent.as_ref().map(|p| p.kind() == Kind::Mail).unwrap_or(true),
+                    _ => parent.is_none(),
+                };
+                if !parent_ok {
+                    return Ok(Element::new(&root).with_text("FolderHierarchy:Status", "5"));
+                }
                 let f = ctx
                     .sess
-                    .create_folder(parent.as_ref(), name.trim(), ftype)
+                    .create_folder(parent.as_ref(), clean_name, ftype)
                     .await?;
                 let sid = short_id(ctx, &f.id).await?;
                 st.folders
@@ -262,9 +300,30 @@ pub async fn folder_change(ctx: &mut Ctx, req: Option<Element>) -> Result<Reply>
                     {
                         return Ok(Element::new(&root).with_text("FolderHierarchy:Status", "3"));
                     }
+                    let clean_name = name.trim();
+                    if clean_name.is_empty() || clean_name.len() > 256 {
+                        return Ok(Element::new(&root).with_text("FolderHierarchy:Status", "10"));
+                    }
+                    if would_cycle(&st, &sid, &parent_sid) {
+                        return Ok(Element::new(&root).with_text("FolderHierarchy:Status", "5"));
+                    }
+                    let parent_ok = match folder.kind() {
+                        Kind::Mail => parent.as_ref().map(|p| p.kind() == Kind::Mail).unwrap_or(true),
+                        _ => parent.is_none(),
+                    };
+                    if !parent_ok {
+                        return Ok(Element::new(&root).with_text("FolderHierarchy:Status", "5"));
+                    }
+                    if st.folders.iter().any(|(other_sid, (p, n, _))| {
+                        other_sid != &sid
+                            && p == &parent_sid
+                            && n.eq_ignore_ascii_case(clean_name)
+                    }) {
+                        return Ok(Element::new(&root).with_text("FolderHierarchy:Status", "2"));
+                    }
                     let nf = ctx
                         .sess
-                        .rename_folder(&folder, parent.as_ref(), name.trim())
+                        .rename_folder(&folder, parent.as_ref(), clean_name)
                         .await?;
                     if nf.id != folder.id {
                         rename_mapping(ctx, &folder.id, &nf.id).await?;

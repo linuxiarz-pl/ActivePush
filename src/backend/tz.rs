@@ -333,7 +333,10 @@ pub fn parse_ical_time(p: &Property, default: Tz) -> Option<IcalTime> {
         .unwrap_or(false)
         || (v.len() == 8 && v.chars().all(|c| c.is_ascii_digit()));
     if is_date {
-        let d = NaiveDate::parse_from_str(&v[..8.min(v.len())], "%Y%m%d").ok()?;
+        if v.len() != 8 || !v.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let d = NaiveDate::parse_from_str(v, "%Y%m%d").ok()?;
         let local = d.and_hms_opt(0, 0, 0)?;
         let utc = default
             .from_local_datetime(&local)

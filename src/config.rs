@@ -687,16 +687,73 @@ impl Settings {
         if self.provisioning.policies.is_empty() {
             return Err("At least one policy is required".into());
         }
-        if !self
-            .provisioning
-            .policies
-            .iter()
-            .any(|p| p.name == self.provisioning.default_policy)
-        {
+        let mut policy_names = std::collections::HashSet::new();
+        for p in &self.provisioning.policies {
+            let name = p.name.trim();
+            if name.is_empty() {
+                return Err("Policy name cannot be empty".into());
+            }
+            if name != p.name {
+                return Err(format!("Policy name cannot have leading/trailing whitespace: '{}'", p.name));
+            }
+            if !policy_names.insert(name) {
+                return Err(format!("Duplicate policy name: {name}"));
+            }
+            if p.maxattsize < -1
+                || p.maxemailbodytruncsize < -1
+                || p.maxemailhtmlbodytruncsize < -1
+            {
+                return Err(format!("Policy '{name}' has a byte limit below -1"));
+            }
+            if p.allowbluetooth > 2 {
+                return Err(format!("Policy '{name}': allowbluetooth must be 0..2"));
+            }
+            if p.allowsmimeencalgneg > 2 {
+                return Err(format!("Policy '{name}': allowsmimeencalgneg must be 0..2"));
+            }
+            if p.maxemailagefilter > 5 {
+                return Err(format!("Policy '{name}': maxemailagefilter must be 0..5"));
+            }
+            if p.maxcalagefilter != 0 && !(4..=7).contains(&p.maxcalagefilter) {
+                return Err(format!("Policy '{name}': maxcalagefilter must be 0 or 4..7"));
+            }
+        }
+        if self.provisioning.default_policy.trim() != self.provisioning.default_policy {
+            return Err("Default policy name cannot have leading/trailing whitespace".into());
+        }
+        if !policy_names.contains(self.provisioning.default_policy.as_str()) {
             return Err("Default policy does not exist".into());
+        }
+        let mut assigned_users = std::collections::HashSet::new();
+        for a in &self.provisioning.user_policies {
+            let user = a.username.trim();
+            if user.is_empty() {
+                return Err("Policy assignment username cannot be empty".into());
+            }
+            if user != a.username {
+                return Err(format!("Policy assignment username has leading/trailing whitespace: '{}'", a.username));
+            }
+            if a.policy.trim() != a.policy {
+                return Err(format!("Policy assignment for '{user}' has whitespace around the policy name"));
+            }
+            if !assigned_users.insert(user.to_ascii_lowercase()) {
+                return Err(format!("Duplicate policy assignment for user: {user}"));
+            }
+            if !policy_names.contains(a.policy.as_str()) {
+                return Err(format!(
+                    "Policy assignment for '{user}' references unknown policy '{}'",
+                    a.policy
+                ));
+            }
         }
         if self.sync.max_items == 0 || self.sync.max_items > 2000 {
             return Err("sync.max_items must be 1..2000".into());
+        }
+        if self.sync.filter_time_max > 7 {
+            return Err("sync.filter_time_max must be 0..7".into());
+        }
+        if self.sync.heartbeat_min > self.sync.heartbeat_max {
+            return Err("sync heartbeat min > max".into());
         }
         if self.ping.check_interval_secs < 5 {
             return Err("ping.check_interval_secs must be >= 5".into());
@@ -847,6 +904,30 @@ mod tests {
         assert_eq!(red.pointer("/smtp/password").unwrap(), "__SET__");
         let merged = s.merge_update(red).unwrap();
         assert_eq!(merged.smtp.password, "secret");
+    }
+
+    #[test]
+    fn policy_references_validate() {
+        let mut s = Settings::default();
+        s.provisioning.user_policies.push(UserPolicy {
+            username: "jan@example.org".into(),
+            policy: "missing".into(),
+        });
+        assert!(s.validate().is_err());
+
+        let mut s = Settings::default();
+        s.provisioning.policies.push(Policy::default());
+        assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn policy_ranges_validate() {
+        let mut s = Settings::default();
+        s.provisioning.policies[0].allowbluetooth = 3;
+        assert!(s.validate().is_err());
+        s.provisioning.policies[0].allowbluetooth = 2;
+        s.provisioning.policies[0].maxattsize = 0;
+        assert!(s.validate().is_ok());
     }
 
     #[test]

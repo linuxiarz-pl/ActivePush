@@ -30,7 +30,7 @@ use crate::util::{self, now};
 use crate::wbxml::{self, Element};
 
 pub const SUPPORTED_VERSIONS: &[&str] = &["2.5", "12.0", "12.1", "14.0", "14.1"];
-pub const COMMANDS: &str = "Sync,SendMail,SmartForward,SmartReply,GetAttachment,GetHierarchy,CreateCollection,DeleteCollection,MoveCollection,FolderSync,FolderCreate,FolderDelete,FolderUpdate,MoveItems,GetItemEstimate,MeetingResponse,Search,Settings,Ping,ItemOperations,Provision,ResolveRecipients,ValidateCert";
+pub const COMMANDS: &str = "Sync,SendMail,SmartForward,SmartReply,GetAttachment,GetHierarchy,FolderSync,FolderCreate,FolderDelete,FolderUpdate,MoveItems,GetItemEstimate,MeetingResponse,Search,Settings,Ping,ItemOperations,Provision,ResolveRecipients,ValidateCert";
 
 #[derive(Debug, Clone, Default)]
 pub struct EasRequest {
@@ -432,7 +432,7 @@ pub async fn handler(
                 let max = s.security.auth_fail_max;
                 let w = s.security.auth_fail_window_secs;
                 let l = s.security.lockout_secs;
-                if app.auth.fail(&ip_key, max * 3, w, l) || app.auth.fail(&user_key, max, w, l) {
+                if app.auth.fail(&ip_key, max.saturating_mul(3), w, l) || app.auth.fail(&user_key, max, w, l) {
                     tracing::warn!(user = %login, ip = %ip_s, "login locked out after repeated failures");
                     db::audit(
                         &app.db,
@@ -502,7 +502,11 @@ pub async fn handler(
         return (StatusCode::FORBIDDEN, "Device type not allowed").into_response();
     }
 
-    let max_body = (s.sync.max_request_mb * 1024 * 1024) as usize;
+    let max_body = s
+        .sync
+        .max_request_mb
+        .saturating_mul(1024 * 1024)
+        .min(usize::MAX as u64) as usize;
     let body = match http_body_util::Limited::new(body, max_body).collect().await {
         Ok(b) => b.to_bytes(),
         Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "Request too large").into_response(),
