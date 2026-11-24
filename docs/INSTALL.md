@@ -84,8 +84,10 @@ with a plain 404.
 ## RustProxy
 
 Create a vhost for the mail domain that routes `/Microsoft-Server-ActiveSync` and the three autodiscover paths
-to `http://127.0.0.1:8081` with a response timeout of at least 3660 s and response buffering disabled; point a
-health check at `/healthz`. RustProxy sets `X-Forwarded-For`, so its address must be in **Security -> Trusted
+to `http://127.0.0.1:8081` with response-header, read and send timeouts of at least 3660 s (the default
+response-header timeout of 120 s cuts every Ping) and response buffering disabled. Disable HTTP/3 for this vhost:
+a held Ping sends no data, so QUIC idle timeouts and mobile NATs close it. Point a health check at `/healthz`
+and do not let passive health checks count long Pings as failures. RustProxy sets `X-Forwarded-For`, so its address must be in **Security -> Trusted
 proxies** (loopback by default).
 
 ## Postfix (submission)

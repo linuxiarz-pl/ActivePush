@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.13 - 2026-11-24
+
+- Instant push: hanging Ping/Sync requests are woken by the IMAP server itself instead of waiting for the next
+  poll. ActivePush keeps one shared watcher per user while any of the user's devices holds a Ping, using IMAP
+  NOTIFY (RFC 5465) for all watched folders when the server offers it, otherwise IDLE (RFC 2177) per folder
+  (INBOX first). Only standard IMAP is used. Measured against Dovecot: Ping answers ~0.5 s after delivery
+  (previously up to `ping.check_interval_secs`). Hints are always verified with STATUS; polling remains as a
+  fallback for uncovered folders, calendars, contacts and while a push connection reconnects (exponential backoff).
+- New settings `ping.push_mode` (`auto`/`notify`/`idle`/`poll`), `ping.push_connections` (default 2) and
+  `ping.idle_renew_secs` (default 1500). The default polling interval for new installations is now 10 s.
+- New mail is reported immediately when UIDNEXT grows, without listing the whole folder first.
+- Requests whose connection is closed before the answer (client gone or reverse proxy timeout) are no longer
+  invisible: they are recorded as `499 aborted after Ns`, release their Live push slot and in-flight entry, and
+  Pings cut off this way are logged with the heartbeat they asked for. Overview and Live show a warning when
+  Pings are repeatedly cut off, pointing at proxy timeouts and HTTP/3.
+- Live page: new column with the change detection method of every held Ping (NOTIFY / IDLE / POLL).
+- Docs: reverse proxy requirements for long Pings (RustProxy response-header timeout, HTTP/3).
+
 ## 0.1.12 - 2026-11-09
 
 - Autodiscover diagnostics now use an address in the tested domain instead of `diagnostics@invalid`, avoiding false `ErrorCode 600` responses when domain restrictions are enabled.

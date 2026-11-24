@@ -766,6 +766,7 @@ async fn overview(State(app): State<Arc<App>>) -> Response {
         "autodiscover": c.autodiscover.load(Ordering::Relaxed),
         "active_requests": app.metrics.active().len(),
         "pings": app.metrics.ping_count(),
+        "aborted_pings": app.metrics.aborted_pings(),
         "devices_total": dev_total,
         "devices_24h": dev_24h,
         "devices_pending": pending,
@@ -837,6 +838,9 @@ async fn live(State(app): State<Arc<App>>) -> Response {
     Json(json!({
         "active": app.metrics.active(),
         "pings": app.metrics.pings(),
+        "aborted_pings": app.metrics.aborted_pings(),
+        "push_watchers": app.push.watchers(),
+        "push_connections": app.push.connections.load(std::sync::atomic::Ordering::Relaxed),
         "recent": app.metrics.recent(200),
         "now": now(),
     }))

@@ -84,6 +84,8 @@ pub struct PingInfo {
     pub lifetime: u64,
     pub folders: usize,
     pub kind: &'static str,
+    /// How changes are detected right now: "notify", "idle", "poll" or a mix ("idle+poll").
+    pub method: String,
 }
 
 struct PingSlot {
@@ -105,6 +107,19 @@ pub struct Metrics {
     pings: Mutex<HashMap<String, PingSlot>>,
     ping_gen: AtomicU64,
     users_seen: Mutex<HashMap<String, i64>>,
+    /// Pings/hanging Syncs whose connection was closed before the server answered:
+    /// (timestamp, seconds held, requested heartbeat).
+    aborted_pings: Mutex<VecDeque<(i64, u64, u64)>>,
+}
+
+/// Summary of Pings cut off before their heartbeat (usually a reverse proxy timeout).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AbortedPings {
+    pub last_hour: usize,
+    /// Median time a cut-off Ping was held (seconds).
+    pub typical_secs: u64,
+    pub typical_heartbeat: u64,
+    pub last_ts: i64,
 }
 
 impl Default for Metrics {
@@ -129,6 +144,7 @@ impl Metrics {
             pings: Mutex::new(HashMap::new()),
             ping_gen: AtomicU64::new(1),
             users_seen: Mutex::new(HashMap::new()),
+            aborted_pings: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -314,6 +330,41 @@ impl Metrics {
             old.cancel.notify_one();
         }
         (cancel, gen)
+    }
+
+    pub fn ping_aborted(&self, held_secs: u64, heartbeat: u64) {
+        let mut a = self.aborted_pings.lock().unwrap();
+        a.push_back((now(), held_secs, heartbeat));
+        while a.len() > 200 {
+            a.pop_front();
+        }
+    }
+
+    pub fn aborted_pings(&self) -> AbortedPings {
+        let cutoff = now() - 3600;
+        let a = self.aborted_pings.lock().unwrap();
+        let recent: Vec<_> = a.iter().filter(|x| x.0 >= cutoff).collect();
+        if recent.is_empty() {
+            return AbortedPings::default();
+        }
+        let mut held: Vec<u64> = recent.iter().map(|x| x.1).collect();
+        held.sort_unstable();
+        let mut hb: Vec<u64> = recent.iter().map(|x| x.2).collect();
+        hb.sort_unstable();
+        AbortedPings {
+            last_hour: recent.len(),
+            typical_secs: held[held.len() / 2],
+            typical_heartbeat: hb[hb.len() / 2],
+            last_ts: recent.iter().map(|x| x.0).max().unwrap_or(0),
+        }
+    }
+
+    pub fn ping_set_method(&self, key: &str, gen: u64, method: &str) {
+        if let Some(slot) = self.pings.lock().unwrap().get_mut(key) {
+            if slot.gen == gen && slot.info.method != method {
+                slot.info.method = method.to_string();
+            }
+        }
     }
 
     pub fn ping_end(&self, key: &str, gen: u64) {

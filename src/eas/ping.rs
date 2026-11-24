@@ -112,7 +112,15 @@ struct Watched {
     id: String,
     folder: BFolder,
     sig: String,
+    /// Next time this folder is polled (hints wake it earlier).
+    next_check: Instant,
+    hinted: bool,
 }
+
+/// Safety poll for folders covered by an IMAP NOTIFY/IDLE connection.
+const COVERED_CHECK: Duration = Duration::from_secs(120);
+/// How often the folder hierarchy is re-validated while a Ping hangs.
+const HIERARCHY_CHECK: Duration = Duration::from_secs(300);
 
 /// Does the device's latest state for `cid` differ from the backend?
 async fn has_changes(ctx: &mut Ctx, cid: &str, folder: &BFolder) -> Result<bool> {
@@ -132,6 +140,37 @@ async fn has_changes(ctx: &mut Ctx, cid: &str, folder: &BFolder) -> Result<bool>
     Ok(!(d.adds.is_empty() && d.changes.is_empty() && d.deletes.is_empty()))
 }
 
+/// Mail signature is `uidvalidity/uidnext/messages/unseen/highestmodseq`. A higher UIDNEXT
+/// with the same UIDVALIDITY means a message was delivered or moved in: report it at once
+/// instead of listing the whole folder first.
+fn new_mail_arrived(old: &str, new: &str) -> bool {
+    let mut o = old.split('/');
+    let mut n = new.split('/');
+    let (Some(ov), Some(ou), Some(nv), Some(nu)) = (o.next(), o.next(), n.next(), n.next()) else {
+        return false;
+    };
+    if ov != nv || ov.is_empty() {
+        return false;
+    }
+    match (ou.parse::<u64>(), nu.parse::<u64>()) {
+        (Ok(a), Ok(b)) => b > a,
+        _ => false,
+    }
+}
+
+/// Ends the Live "push" slot even when the request future is dropped (client/proxy gone).
+struct PingSlotGuard {
+    app: std::sync::Arc<crate::app::App>,
+    key: String,
+    gen: u64,
+}
+
+impl Drop for PingSlotGuard {
+    fn drop(&mut self) {
+        self.app.metrics.ping_end(&self.key, self.gen);
+    }
+}
+
 /// Wait until one of the collections changes. Returns Ok(None) on timeout/interruption,
 /// Err("hierarchy") if a collection does not exist anymore.
 pub async fn wait_for_changes(
@@ -141,12 +180,15 @@ pub async fn wait_for_changes(
     kind: &'static str,
 ) -> Result<Option<Vec<String>>> {
     let mut watched = Vec::new();
+    let start = Instant::now();
     for id in ids {
         match resolve(ctx, id).await? {
             Some(f) => watched.push(Watched {
                 id: id.clone(),
                 folder: f,
                 sig: String::new(),
+                next_check: start,
+                hinted: false,
             }),
             None => {
                 ctx.app.stale_add(ctx.dev.id, id);
@@ -156,6 +198,8 @@ pub async fn wait_for_changes(
             }
         }
     }
+    ctx.heartbeat
+        .store(lifetime, std::sync::atomic::Ordering::Relaxed);
     let key = ctx.ping_key();
     let (cancel, gen) = ctx.app.metrics.ping_start(
         &key,
@@ -167,7 +211,25 @@ pub async fn wait_for_changes(
             lifetime,
             folders: watched.len(),
             kind,
+            method: "poll".into(),
         },
+    );
+    let _slot = PingSlotGuard {
+        app: ctx.app.clone(),
+        key: key.clone(),
+        gen,
+    };
+    let mail: Vec<String> = watched
+        .iter()
+        .filter(|w| w.folder.kind() == Kind::Mail)
+        .map(|w| w.folder.path().to_string())
+        .collect();
+    let mut sub = crate::push::PushHub::subscribe(
+        &ctx.app,
+        ctx.sess.pool_key(),
+        &ctx.sess.login,
+        ctx.sess.password(),
+        mail,
     );
     let result = async {
         // initial check: changes that happened while the device was not pinging
@@ -196,21 +258,78 @@ pub async fn wait_for_changes(
             .checked_add(wait_for)
             .ok_or_else(|| anyhow::anyhow!("heartbeat interval too large"))?;
         let interval = Duration::from_secs(ctx.s.ping.check_interval_secs.max(5));
-        let mut checks = 0u32;
+        let mut next_hierarchy = Instant::now() + HIERARCHY_CHECK;
+        let mut method = String::new();
         loop {
+            // schedule: covered folders are only safety-polled, the rest every interval
             let now_i = Instant::now();
+            let mut labels: Vec<&'static str> = Vec::new();
+            for w in watched.iter_mut() {
+                let covered = sub.as_ref().and_then(|s| {
+                    (w.folder.kind() == Kind::Mail)
+                        .then(|| s.covered(w.folder.path()))
+                        .flatten()
+                });
+                let label = covered.map(|m| m.as_str()).unwrap_or("poll");
+                if !labels.contains(&label) {
+                    labels.push(label);
+                }
+                let step = if covered.is_some() {
+                    COVERED_CHECK
+                } else {
+                    interval
+                };
+                if w.next_check <= now_i {
+                    w.next_check = now_i + step;
+                } else if w.next_check > now_i + step {
+                    // coverage was lost: fall back to the normal interval right away
+                    w.next_check = now_i + step;
+                }
+            }
+            labels.sort();
+            let m = labels.join("+");
+            if m != method {
+                ctx.app.metrics.ping_set_method(&key, gen, &m);
+                method = m;
+            }
             if now_i >= deadline {
                 return Ok(None);
             }
-            let sleep = interval.min(deadline - now_i);
+            let wake = watched
+                .iter()
+                .map(|w| w.next_check)
+                .min()
+                .unwrap_or(deadline)
+                .min(deadline)
+                .min(next_hierarchy);
+            let hint = async {
+                match sub.as_mut() {
+                    Some(s) => s.recv().await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
-                _ = tokio::time::sleep(sleep) => {}
+                _ = tokio::time::sleep_until(wake.into()) => {}
+                h = hint => {
+                    for w in watched.iter_mut() {
+                        let hit = match &h {
+                            crate::push::Hint::All => w.folder.kind() == Kind::Mail,
+                            crate::push::Hint::Mailbox(m) => w.folder.kind() == Kind::Mail
+                                && crate::push::same_mailbox(m, w.folder.path()),
+                        };
+                        w.hinted |= hit;
+                    }
+                }
                 _ = cancel.notified() => return Ok(None),
                 _ = ctx.app.shutdown.cancelled() => return Ok(None),
             }
-            checks += 1;
+            let now_i = Instant::now();
             let mut changed = Vec::new();
             for w in watched.iter_mut() {
+                if !(w.hinted || w.next_check <= now_i) {
+                    continue;
+                }
+                w.hinted = false;
                 let sig = match ctx.sess.signature(&w.folder).await {
                     Ok(s) => s,
                     Err(e) => {
@@ -219,8 +338,9 @@ pub async fn wait_for_changes(
                     }
                 };
                 if sig != w.sig {
+                    let fast = w.folder.kind() == Kind::Mail && new_mail_arrived(&w.sig, &sig);
                     w.sig = sig;
-                    if has_changes(ctx, &w.id.clone(), &w.folder.clone()).await? {
+                    if fast || has_changes(ctx, &w.id.clone(), &w.folder.clone()).await? {
                         changed.push(w.id.clone());
                     }
                 }
@@ -228,8 +348,9 @@ pub async fn wait_for_changes(
             if !changed.is_empty() {
                 return Ok(Some(changed));
             }
-            // every ~10 checks verify the folders still exist
-            if checks % 10 == 0 && kind == "ping" {
+            // periodically verify the folders still exist
+            if kind == "ping" && Instant::now() >= next_hierarchy {
+                next_hierarchy = Instant::now() + HIERARCHY_CHECK;
                 ctx.sess.invalidate_folders();
                 let all = ctx.sess.folders().await?;
                 if watched
@@ -242,6 +363,20 @@ pub async fn wait_for_changes(
         }
     }
     .await;
-    ctx.app.metrics.ping_end(&key, gen);
+    drop(sub.take());
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::new_mail_arrived;
+
+    #[test]
+    fn uidnext_fast_path() {
+        assert!(new_mail_arrived("7/10/9/1/50", "7/11/10/2/51"));
+        assert!(!new_mail_arrived("7/10/9/1/50", "7/10/9/0/51"));
+        assert!(!new_mail_arrived("7/10/9/1/50", "8/11/1/1/1"));
+        assert!(!new_mail_arrived("", "7/11/10/2/51"));
+        assert!(!new_mail_arrived("abc", "def"));
+    }
 }

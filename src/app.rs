@@ -34,6 +34,7 @@ pub struct App {
     pub metrics: Metrics,
     pub auth: AuthGuard,
     pub pool: Arc<ImapPool>,
+    pub push: crate::push::PushHub,
     pub logs: Arc<LogRing>,
     pub started: Instant,
     pub started_ts: i64,
@@ -86,6 +87,7 @@ impl App {
             metrics: Metrics::new(),
             auth: AuthGuard::default(),
             pool: Arc::new(ImapPool::new(secret)),
+            push: crate::push::PushHub::default(),
             logs,
             started: Instant::now(),
             started_ts: crate::util::now(),
@@ -115,6 +117,7 @@ impl App {
         self.settings_rev.store(rev, Ordering::SeqCst);
         // backend endpoints may have changed
         self.pool.clear();
+        self.push.reset();
         self.auth.clear_cache();
     }
 

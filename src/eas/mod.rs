@@ -327,6 +327,8 @@ pub struct Ctx {
     pub items_in: u64,
     pub status: String,
     pub debug: bool,
+    /// Heartbeat of a hanging Ping/Sync (seconds), shared with the abort guard.
+    pub heartbeat: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Ctx {
@@ -579,6 +581,28 @@ pub async fn handler(
         version: req.version.clone(),
     });
 
+    let mut guard = RequestGuard {
+        app: app.clone(),
+        active_id,
+        started,
+        heartbeat: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        template: Some(Event {
+            ts: 0,
+            user: login.clone(),
+            device_id: req.device_id.clone(),
+            device_type: req.device_type.clone(),
+            command: req.cmd.clone(),
+            ip: ip_s.clone(),
+            http: 499,
+            status: String::new(),
+            ms: 0,
+            bytes_in: body.len() as u64,
+            bytes_out: 0,
+            items_out: 0,
+            items_in: 0,
+        }),
+    };
+
     let mut ctx = Ctx {
         app: app.clone(),
         s: s.clone(),
@@ -590,6 +614,7 @@ pub async fn handler(
         items_in: 0,
         status: String::new(),
         debug,
+        heartbeat: guard.heartbeat.clone(),
     };
     // A new request from the device ends its hanging Ping/Sync.
     if ctx.req.cmd != "Ping" && ctx.req.cmd != "Sync" {
@@ -639,30 +664,74 @@ pub async fn handler(
     if ms > 5000 && req.cmd != "Ping" && req.cmd != "Sync" {
         tracing::info!(user = %login, cmd = %req.cmd, ms, "slow request");
     }
-    app.metrics.end(
-        active_id,
-        Event {
-            ts: now(),
-            user: login.clone(),
-            device_id: req.device_id.clone(),
-            device_type: req.device_type.clone(),
-            command: req.cmd.clone(),
-            ip: ip_s,
-            http,
-            status: if ctx.status.is_empty() {
-                "ok".into()
-            } else {
-                ctx.status.clone()
-            },
-            ms,
-            bytes_in: body.len() as u64,
-            bytes_out: out_len as u64,
-            items_out: ctx.items_out,
-            items_in: ctx.items_in,
+    guard.finish(Event {
+        ts: now(),
+        user: login.clone(),
+        device_id: req.device_id.clone(),
+        device_type: req.device_type.clone(),
+        command: req.cmd.clone(),
+        ip: ip_s,
+        http,
+        status: if ctx.status.is_empty() {
+            "ok".into()
+        } else {
+            ctx.status.clone()
         },
-    );
+        ms,
+        bytes_in: body.len() as u64,
+        bytes_out: out_len as u64,
+        items_out: ctx.items_out,
+        items_in: ctx.items_in,
+    });
     ctx.sess.close().await;
     resp
+}
+
+/// Records a request even when its future is dropped before completion: the client or
+/// a reverse proxy closed the connection (for Ping typically a proxy timeout shorter than
+/// the heartbeat). Without it such requests would vanish from the panel.
+struct RequestGuard {
+    app: Arc<App>,
+    active_id: u64,
+    started: Instant,
+    heartbeat: Arc<std::sync::atomic::AtomicU64>,
+    template: Option<Event>,
+}
+
+impl RequestGuard {
+    fn finish(&mut self, ev: Event) {
+        self.template = None;
+        self.app.metrics.end(self.active_id, ev);
+    }
+}
+
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        let Some(mut ev) = self.template.take() else {
+            return;
+        };
+        let held = self.started.elapsed();
+        ev.ts = now();
+        ev.ms = held.as_millis() as u64;
+        ev.status = format!(
+            "aborted after {}s (connection closed by client or proxy)",
+            held.as_secs()
+        );
+        let hanging = ev.command == "Ping" || ev.command == "Sync";
+        let heartbeat = self.heartbeat.load(std::sync::atomic::Ordering::Relaxed);
+        if hanging && heartbeat > 0 && held.as_secs() >= 5 {
+            self.app.metrics.ping_aborted(held.as_secs(), heartbeat);
+            tracing::warn!(
+                user = %ev.user, device = %ev.device_id, cmd = %ev.command,
+                held_secs = held.as_secs(), heartbeat,
+                "request aborted before the server answered - check reverse proxy timeouts (>= heartbeat) and HTTP/3"
+            );
+        } else {
+            tracing::info!(user = %ev.user, device = %ev.device_id, cmd = %ev.command,
+                ms = ev.ms, "request aborted by client");
+        }
+        self.app.metrics.end(self.active_id, ev);
+    }
 }
 
 fn needs_provisioning(cmd: &str) -> bool {

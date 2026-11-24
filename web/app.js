@@ -313,6 +313,7 @@
         tile(T('Nieudane logowania', 'Failed logins'), fmtNum(o.auth_failures), T(`${o.lockouts} blokad aktywnych`, `${o.lockouts} active lockouts`), o.lockouts ? 'bad' : '', spark(ts.map((b) => b.auth_failures), 'k5')),
         tile(T('Transfer', 'Transfer'), fmtBytes(o.bytes_out), `↑ ${fmtBytes(o.bytes_in)}`, '', spark(ts.map((b) => b.bytes_out), 'k4')),
       ].join('');
+      if (o.aborted_pings && o.aborted_pings.last_hour >= 3) $('#tiles').insertAdjacentHTML('afterbegin', abortedNotice(o.aborted_pings));
       if (o.devices_pending || o.wipes_pending) {
         $('#tiles').insertAdjacentHTML('afterbegin', `<div class="notice">${o.devices_pending ? `<span><b>${o.devices_pending}</b> ${T('urządzeń czeka na zatwierdzenie', 'devices await approval')}</span>` : ''}${o.wipes_pending ? `<span><b>${o.wipes_pending}</b> ${T('zdalnych wymazań w toku', 'remote wipes pending')}</span>` : ''}</div>`);
       }
@@ -367,9 +368,11 @@
     every(300000, () => hourly().catch(() => {}));
   };
 
+  const abortedNotice = (a) => (a && a.last_hour >= 3) ? `<div class="notice"><span><b>${a.last_hour}</b> ${T(`Pingów w ciągu godziny zerwanych przed odpowiedzią (typowo po ${fmtDur(a.typical_secs)}, heartbeat ${fmtDur(a.typical_heartbeat)}). Sprawdź timeouty reverse proxy (odpowiedź/odczyt ≥ 3660 s, buforowanie wyłączone) i wyłącz HTTP/3 dla vhosta ActiveSync.`, `Pings in the last hour were cut off before the answer (typically after ${fmtDur(a.typical_secs)}, heartbeat ${fmtDur(a.typical_heartbeat)}). Check reverse proxy timeouts (response/read >= 3660 s, buffering off) and disable HTTP/3 for the ActiveSync vhost.`)}</span></div>` : '';
+
   PAGES.live = async (v) => {
     v.innerHTML = head(T('NA ŻYWO', 'LIVE'), T('Ruch na żywo', 'Live traffic'), T('Trwające żądania, połączenia push (Ping / hanging Sync) i strumień zakończonych żądań.', 'In-flight requests, push connections (Ping / hanging Sync) and a stream of finished requests.'), `<button class="quiet" id="pause">${T('Pauza', 'Pause')}</button>`) +
-      `<div class="grid two">
+      `<div id="aborted"></div><div class="grid two">
         <div class="card"><div class="card-heading"><div><span class="small-label">PUSH</span><h2>${T('Aktywne połączenia push', 'Active push connections')}</h2></div><span class="pill live" id="ping-n">0</span></div><div class="table-scroll" id="pings"></div></div>
         <div class="card"><div class="card-heading"><div><span class="small-label">IN-FLIGHT</span><h2>${T('Trwające żądania', 'Requests in progress')}</h2></div><span class="pill" id="act-n">0</span></div><div class="table-scroll" id="active"></div></div>
       </div>
@@ -404,10 +407,11 @@
       const d = await api('GET', '/api/live').catch(() => null);
       if (!d || !v.isConnected) return;
       $('#ping-n', v).textContent = d.pings.length;
+      stableHtml($('#aborted', v), abortedNotice(d.aborted_pings));
       $('#act-n', v).textContent = d.active.length;
-      const pingsHtml = d.pings.length ? `<table><thead><tr><th>${T('Użytkownik', 'User')}</th><th>${T('Urządzenie', 'Device')}</th><th>${T('Typ', 'Kind')}</th><th class="num">${T('Foldery', 'Folders')}</th><th>${T('Heartbeat', 'Heartbeat')}</th></tr></thead><tbody>${d.pings.sort((a, b) => a.started - b.started).map((p) => {
+      const pingsHtml = d.pings.length ? `<table><thead><tr><th>${T('Użytkownik', 'User')}</th><th>${T('Urządzenie', 'Device')}</th><th>${T('Typ', 'Kind')}</th><th class="num">${T('Foldery', 'Folders')}</th><th>${T('Wykrywanie', 'Detection')}</th><th>${T('Heartbeat', 'Heartbeat')}</th></tr></thead><tbody>${d.pings.sort((a, b) => a.started - b.started).map((p) => {
         const el = d.now - p.started, pct = Math.min(100, (el / Math.max(1, p.lifetime)) * 100);
-        return `<tr><td>${esc(p.user)}</td><td title="${esc(p.device_id)}">${esc(p.device_type)}<span class="sub">${esc(p.device_id)}</span></td><td>${esc(p.kind)}</td><td class="num">${p.folders}</td><td>${fmtDur(el)} / ${fmtDur(p.lifetime)}<div class="countdown"><div data-w="${pct}"></div></div></td></tr>`;
+        return `<tr><td>${esc(p.user)}</td><td title="${esc(p.device_id)}">${esc(p.device_type)}<span class="sub">${esc(p.device_id)}</span></td><td>${esc(p.kind)}</td><td class="num">${p.folders}</td><td>${esc((p.method || 'poll').toUpperCase().replace(/\+/g, ' + '))}</td><td>${fmtDur(el)} / ${fmtDur(p.lifetime)}<div class="countdown"><div data-w="${pct}"></div></div></td></tr>`;
       }).join('')}</tbody></table>` : `<div class="empty">${T('Brak połączeń push', 'No push connections')}</div>`;
       const activeHtml = d.active.length ? `<table><thead><tr><th>${T('Komenda', 'Command')}</th><th>${T('Użytkownik', 'User')}</th><th>${T('Urządzenie', 'Device')}</th><th>IP</th><th class="num">${T('Czas', 'Time')}</th></tr></thead><tbody>${d.active.map((a) => `<tr><td>${esc(a.command)}</td><td>${esc(a.user)}</td><td>${esc(a.device_type)}<span class="sub">AS ${esc(a.version)}</span></td><td>${esc(a.ip)}</td><td class="num">${fmtDur(d.now - a.started)}</td></tr>`).join('')}</tbody></table>` : `<div class="empty">${T('Brak', 'None')}</div>`;
       stableHtml($('#pings', v), pingsHtml);
@@ -726,8 +730,11 @@
       ['sync.search_wait_secs', T('Limit czasu wyszukiwania (s)', 'Search time limit (s)'), 'number'], ['sync.search_max_results', T('Maks. wyników wyszukiwania', 'Max search results'), 'number'],
       ['sync.retry_after_secs', 'Retry-After (s)', 'number'],
     ]) +
-    section(s, 'Push (Ping)', T('Urządzenia trzymają otwarte połączenie; serwer sprawdza zmiany w backendzie co zadany interwał.', 'Devices keep a connection open; the server checks the backend for changes every interval.'), [
-      ['ping.check_interval_secs', T('Interwał sprawdzania (s)', 'Check interval (s)'), 'number', { min: 5 }],
+    section(s, 'Push (Ping)', T('Urządzenia trzymają otwarte połączenie. Zmiany w poczcie serwer IMAP zgłasza od razu (NOTIFY/IDLE); pozostałe foldery, kalendarze i kontakty są sprawdzane co interwał.', 'Devices keep a connection open. The IMAP server reports mail changes immediately (NOTIFY/IDLE); other folders, calendars and contacts are checked every interval.'), [
+      ['ping.push_mode', T('Wykrywanie zmian w poczcie', 'Mail change detection'), 'select', { options: [['auto', T('automatycznie (NOTIFY, inaczej IDLE)', 'automatic (NOTIFY, else IDLE)')], ['notify', 'IMAP NOTIFY'], ['idle', 'IMAP IDLE'], ['poll', T('tylko odpytywanie', 'polling only')]] }],
+      ['ping.push_connections', T('Połączenia IMAP push na użytkownika (0 = tylko odpytywanie)', 'IMAP push connections per user (0 = polling only)'), 'number', { min: 0, max: 20 }],
+      ['ping.idle_renew_secs', T('Odnawianie IDLE (s)', 'IDLE renewal (s)'), 'number', { min: 60, max: 1740 }],
+      ['ping.check_interval_secs', T('Interwał odpytywania (s)', 'Polling interval (s)'), 'number', { min: 5 }],
       ['ping.lifetime_min', T('Min. heartbeat (s)', 'Min heartbeat (s)'), 'number'], ['ping.lifetime_max', T('Maks. heartbeat (s)', 'Max heartbeat (s)'), 'number'],
       ['ping.max_folders', T('Maks. folderów', 'Max folders'), 'number'],
     ]) +

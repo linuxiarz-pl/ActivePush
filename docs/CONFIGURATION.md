@@ -51,6 +51,25 @@ flags (`active-push --help`).
 | `ZPUSH_HOST` (autodiscover) | `autodiscover.server_url` |
 | `STATE_MACHINE`, `IPC_PROVIDER` | not needed - states in SQLite, IPC in process |
 
+## Push (Ping)
+
+Mail changes are reported by the IMAP server itself, so a hanging Ping answers about a second after delivery
+instead of waiting for the next poll. Only standard IMAP is used (no server-side scripts or plugins):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `ping.push_mode` | `auto` | `auto`: NOTIFY (RFC 5465) when the server offers it, otherwise IDLE (RFC 2177); `notify`, `idle`, or `poll` (polling only, Z-Push behaviour) |
+| `ping.push_connections` | `2` | extra IMAP connections per user for push. NOTIFY needs one for all folders; IDLE needs one per folder (INBOX first). `0` = polling only |
+| `ping.idle_renew_secs` | `1500` | IDLE is restarted after this many seconds (60..1740; RFC 2177 recommends < 29 min) |
+| `ping.check_interval_secs` | `10` | polling interval for folders without push (calendars, contacts, mail folders beyond `push_connections` in IDLE mode) and while a push connection reconnects |
+
+Push connections are shared by all devices of a user, open only while one of them holds a Ping and close
+about 90 s after the last one ends. Folders with push are additionally re-checked every 120 s as a safety
+net. Keep `push_connections` below the server's per-user limit (Dovecot `mail_max_userip_connections`,
+default 10) together with the normal connection pool (`imap.pool_max_per_user`). The **Live** page shows the
+detection method of every held Ping (`NOTIFY`, `IDLE`, `POLL` or a mix).
+
+
 DAV paths accept `%u` (login), `%l` (local part) and `%d` (domain).
 
 ## Settings without a Z-Push counterpart

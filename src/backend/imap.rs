@@ -321,6 +321,22 @@ pub struct ImapConn {
     timeout: Duration,
     pub last_used: std::time::Instant,
     pub broken: bool,
+    /// Bytes read while waiting in IDLE that do not yet form a full line.
+    idle_buf: Vec<u8>,
+    idle_tag: Option<String>,
+}
+
+/// One unsolicited line received while a connection waits in IDLE.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdleEvent {
+    /// `* STATUS <mailbox> (...)` sent for a NOTIFY-watched mailbox (raw, still UTF-7 encoded).
+    Status(String),
+    /// `* n EXISTS` / `EXPUNGE` / `FETCH` / `VANISHED` for the selected mailbox.
+    Selected,
+    /// The server is closing the connection.
+    Bye,
+    /// Keep-alive (`* OK Still here`), continuation or anything else without meaning here.
+    Other,
 }
 
 impl ImapConn {
@@ -346,6 +362,8 @@ impl ImapConn {
             timeout,
             last_used: std::time::Instant::now(),
             broken: false,
+            idle_buf: Vec::new(),
+            idle_tag: None,
         };
         let greeting = conn.read_line_full().await?;
         if !greeting.starts_with(b"* OK") && !greeting.starts_with(b"* PREAUTH") {
@@ -767,6 +785,132 @@ impl ImapConn {
             .map(|_| ())
     }
 
+    // ------------------------------------------------------------- push (IDLE / NOTIFY)
+
+    /// Open a mailbox read-only (no \Recent or \Seen side effects).
+    pub async fn examine(&mut self, mailbox: &str) -> Result<()> {
+        self.selected = None;
+        self.run(&format!("EXAMINE {}", quote(mailbox))).await?;
+        Ok(())
+    }
+
+    /// RFC 5465: ask for STATUS notifications about the given mailboxes.
+    pub async fn notify_set(&mut self, mailboxes: &[String]) -> Result<()> {
+        let list = mailboxes
+            .iter()
+            .map(|m| quote(m))
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.run(&format!(
+            "NOTIFY SET (MAILBOXES ({list}) (MessageNew MessageExpunge FlagChange))"
+        ))
+        .await?;
+        Ok(())
+    }
+
+    /// Enter IDLE (RFC 2177). Lines are then read with [`ImapConn::idle_next`] until
+    /// [`ImapConn::idle_done`] is called.
+    pub async fn idle_start(&mut self) -> Result<Vec<IdleEvent>> {
+        if self.broken {
+            bail!("IMAP connection is broken");
+        }
+        let tag = self.next_tag();
+        let timeout = self.timeout;
+        let res = tokio::time::timeout(timeout, async {
+            self.send_line(format!("{tag} IDLE").as_bytes()).await?;
+            let mut early = Vec::new();
+            loop {
+                let line = self.idle_line().await?;
+                if line.starts_with(b"+") {
+                    return Ok(early);
+                }
+                if line.starts_with(tag.as_bytes()) {
+                    bail!(
+                        "IMAP IDLE rejected: {}",
+                        String::from_utf8_lossy(&line).trim()
+                    );
+                }
+                early.push(classify_idle_line(&line));
+            }
+        })
+        .await
+        .unwrap_or_else(|_| Err(anyhow!("IMAP IDLE start timeout")));
+        match res {
+            Ok(early) => {
+                self.idle_tag = Some(tag);
+                Ok(early)
+            }
+            Err(e) => {
+                self.broken = true;
+                Err(e)
+            }
+        }
+    }
+
+    /// Wait for the next unsolicited line during IDLE. Cancel safe: it can be used in
+    /// `tokio::select!` and no partially received line is lost.
+    pub async fn idle_next(&mut self) -> Result<IdleEvent> {
+        let line = self.idle_line().await?;
+        let ev = classify_idle_line(&line);
+        if ev == IdleEvent::Bye {
+            self.broken = true;
+        }
+        Ok(ev)
+    }
+
+    /// Leave IDLE and wait for its tagged completion.
+    pub async fn idle_done(&mut self) -> Result<()> {
+        let Some(tag) = self.idle_tag.take() else {
+            return Ok(());
+        };
+        let timeout = self.timeout;
+        let res = tokio::time::timeout(timeout, async {
+            self.send_line(b"DONE").await?;
+            loop {
+                let line = self.idle_line().await?;
+                if line.starts_with(tag.as_bytes()) {
+                    return Ok(());
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| Err(anyhow!("IMAP IDLE end timeout")));
+        self.last_used = std::time::Instant::now();
+        if res.is_err() || !self.idle_buf.is_empty() {
+            // anything left over would desynchronise the normal command path
+            self.broken = true;
+        }
+        res
+    }
+
+    /// Cancel-safe line reader: data moves from the BufReader into `idle_buf` without an
+    /// await point in between, so dropping the future never loses bytes.
+    async fn idle_line(&mut self) -> Result<Vec<u8>> {
+        loop {
+            if let Some(pos) = self.idle_buf.iter().position(|b| *b == b'\n') {
+                return Ok(self.idle_buf.drain(..=pos).collect());
+            }
+            let chunk = match self.io.fill_buf().await {
+                Ok(c) => c,
+                Err(e) => {
+                    self.broken = true;
+                    return Err(e.into());
+                }
+            };
+            if chunk.is_empty() {
+                self.broken = true;
+                bail!("IMAP connection closed");
+            }
+            let n = chunk.len();
+            self.idle_buf.extend_from_slice(chunk);
+            self.io.consume(n);
+            if self.idle_buf.len() > 1024 * 1024 {
+                self.broken = true;
+                bail!("IMAP IDLE line too long");
+            }
+        }
+    }
+
     // ------------------------------------------------------------- plumbing
 
     async fn send_line(&mut self, line: &[u8]) -> Result<()> {
@@ -921,6 +1065,37 @@ impl ImapConn {
     }
 }
 
+/// Classify one line received during IDLE.
+pub fn classify_idle_line(line: &[u8]) -> IdleEvent {
+    if !line.starts_with(b"* ") {
+        return IdleEvent::Other;
+    }
+    let text = String::from_utf8_lossy(&line[2..]);
+    let mut parts = text.split_whitespace();
+    let first = parts.next().unwrap_or("").to_ascii_uppercase();
+    match first.as_str() {
+        "BYE" => return IdleEvent::Bye,
+        "STATUS" => {
+            let u = Untagged { raw: line.to_vec() };
+            if let Ok(v) = u.values() {
+                if let Some(name) = v.get(1).and_then(|n| n.as_str()) {
+                    return IdleEvent::Status(name);
+                }
+            }
+            return IdleEvent::Other;
+        }
+        "VANISHED" => return IdleEvent::Selected,
+        _ => {}
+    }
+    if first.chars().all(|c| c.is_ascii_digit()) && !first.is_empty() {
+        let what = parts.next().unwrap_or("").to_ascii_uppercase();
+        if matches!(what.as_str(), "EXISTS" | "EXPUNGE" | "FETCH") {
+            return IdleEvent::Selected;
+        }
+    }
+    IdleEvent::Other
+}
+
 fn truncate(s: &str, n: usize) -> String {
     if s.len() <= n {
         s.to_string()
@@ -1068,6 +1243,34 @@ mod tests {
         let v = u.values().unwrap();
         assert_eq!(v[3].as_str().unwrap(), "Sent Items");
         assert_eq!(v[2].as_str().unwrap(), "/");
+    }
+
+    #[test]
+    fn idle_lines() {
+        assert_eq!(
+            classify_idle_line(b"* STATUS \"Sent Items\" (MESSAGES 1 UIDNEXT 2)\r\n"),
+            IdleEvent::Status("Sent Items".into())
+        );
+        assert_eq!(
+            classify_idle_line(b"* STATUS INBOX (UNSEEN 0)\r\n"),
+            IdleEvent::Status("INBOX".into())
+        );
+        assert_eq!(classify_idle_line(b"* 12 EXISTS\r\n"), IdleEvent::Selected);
+        assert_eq!(classify_idle_line(b"* 3 EXPUNGE\r\n"), IdleEvent::Selected);
+        assert_eq!(
+            classify_idle_line(b"* 3 FETCH (FLAGS (\\Seen))\r\n"),
+            IdleEvent::Selected
+        );
+        assert_eq!(
+            classify_idle_line(b"* VANISHED 4:5\r\n"),
+            IdleEvent::Selected
+        );
+        assert_eq!(classify_idle_line(b"* OK Still here\r\n"), IdleEvent::Other);
+        assert_eq!(
+            classify_idle_line(b"* BYE shutting down\r\n"),
+            IdleEvent::Bye
+        );
+        assert_eq!(classify_idle_line(b"+ idling\r\n"), IdleEvent::Other);
     }
 
     #[test]

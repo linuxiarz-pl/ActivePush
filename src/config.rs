@@ -297,24 +297,50 @@ impl Default for SyncSettings {
     }
 }
 
+/// How Ping learns about mailbox changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PushMode {
+    /// NOTIFY when the IMAP server offers it, otherwise IDLE, plus polling as fallback.
+    #[default]
+    Auto,
+    /// Prefer NOTIFY (falls back to IDLE when the server does not offer it).
+    Notify,
+    /// IDLE only (one connection per watched mailbox).
+    Idle,
+    /// Polling only (Z-Push PING_INTERVAL behaviour).
+    Poll,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PingSettings {
-    /// PING_INTERVAL - how often backend changes are checked while a Ping hangs.
+    /// PING_INTERVAL - how often backend changes are polled while a Ping hangs, for folders
+    /// that are not watched by IMAP NOTIFY/IDLE (and for calendars/contacts).
     pub check_interval_secs: u64,
     /// PING_LOWER_BOUND_LIFETIME / PING_HIGHER_BOUND_LIFETIME.
     pub lifetime_min: u64,
     pub lifetime_max: u64,
     pub max_folders: usize,
+    /// Change detection for mail folders.
+    pub push_mode: PushMode,
+    /// Extra IMAP connections per user used for NOTIFY/IDLE (shared by all devices of the
+    /// user, open only while one of them has a Ping). 0 = polling only.
+    pub push_connections: usize,
+    /// Restart IDLE after this many seconds (RFC 2177 recommends < 29 minutes).
+    pub idle_renew_secs: u64,
 }
 
 impl Default for PingSettings {
     fn default() -> Self {
         PingSettings {
-            check_interval_secs: 30,
+            check_interval_secs: 10,
             lifetime_min: 60,
             lifetime_max: 3540,
             max_folders: 300,
+            push_mode: PushMode::Auto,
+            push_connections: 2,
+            idle_renew_secs: 1500,
         }
     }
 }
@@ -760,6 +786,12 @@ impl Settings {
         }
         if self.ping.lifetime_min > self.ping.lifetime_max {
             return Err("ping lifetime min > max".into());
+        }
+        if self.ping.push_connections > 20 {
+            return Err("ping.push_connections must be 0..20".into());
+        }
+        if !(60..=1740).contains(&self.ping.idle_renew_secs) {
+            return Err("ping.idle_renew_secs must be 60..1740".into());
         }
         if self.smtp.method == SendMethod::Sendmail
             && !std::path::Path::new(&self.smtp.sendmail_path).is_absolute()

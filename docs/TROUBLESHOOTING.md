@@ -33,8 +33,21 @@ apply the policy (e.g. it does not support encryption), relax the policy or enab
 
 ## Push is late
 
-Push latency is at most `ping.check_interval_secs` (default 30 s). The reverse proxy must allow long requests
-(`proxy_read_timeout 3660s`, buffering off). The **Live** page shows every held Ping and its heartbeat.
+With `ping.push_mode = auto` mail changes arrive about a second after delivery (IMAP NOTIFY/IDLE); folders
+without push are polled every `ping.check_interval_secs`. The **Live** page shows the detection method of
+every held Ping; `POLL` for a mail folder means the push connection could not be opened (see the log line
+`IMAP push connection failed`).
+
+If push is late although the method is `NOTIFY`/`IDLE`, the Ping usually never reaches its heartbeat: a
+reverse proxy closes it first. Such requests are recorded as `499 aborted after Ns (connection closed by
+client or proxy)` and logged as `request aborted before the server answered`; the panel shows a warning when
+this happens repeatedly. iOS then backs off and only syncs when the Mail app is opened. Fix the proxy:
+
+- response (header) and read/send timeouts of at least 3660 s, response buffering off
+  (RustProxy: `response_header_timeout` defaults to 120 s);
+- disable HTTP/3 for the ActiveSync vhost - QUIC connections are closed after their idle timeout
+  (RustProxy default 10 s) because a held Ping sends no data, and mobile NATs drop idle UDP quickly;
+- passive health checks must not count long Pings as backend failures.
 
 ## HTTP 503 with Retry-After
 

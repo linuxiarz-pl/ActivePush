@@ -12,6 +12,7 @@ pub mod eas;
 pub mod logging;
 pub mod metrics;
 pub mod probe;
+pub mod push;
 pub mod server;
 pub mod tls;
 pub mod util;

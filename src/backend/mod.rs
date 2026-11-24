@@ -111,7 +111,7 @@ pub enum RawItem {
 
 // ------------------------------------------------------------------ IMAP pool
 
-type PoolKey = [u8; 32];
+pub type PoolKey = [u8; 32];
 
 pub struct ImapPool {
     inner: Mutex<HashMap<PoolKey, Vec<ImapConn>>>,
@@ -232,6 +232,11 @@ impl Session {
 
     pub fn password(&self) -> &str {
         &self.password
+    }
+
+    /// Credential-bound key (HMAC of login + password) shared with the connection pool.
+    pub fn pool_key(&self) -> PoolKey {
+        self.pool_key
     }
 
     /// Authenticate against IMAP (or reuse a pooled authenticated connection).
