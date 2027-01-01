@@ -3,6 +3,7 @@
 pub mod convert;
 pub mod folders;
 pub mod itemops;
+pub mod login;
 pub mod mailcmd;
 pub mod misc;
 pub mod ping;
@@ -19,10 +20,9 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
-use http_body_util::BodyExt;
 
 use crate::app::App;
-use crate::backend::{AuthResult, Session};
+use crate::backend::Session;
 use crate::config::{LoginFormat, Settings};
 use crate::db::{self, Device};
 use crate::metrics::{ActiveRequest, Event};
@@ -101,7 +101,7 @@ pub fn parse_request(uri: &Uri, headers: &HeaderMap) -> Result<EasRequest, &'sta
             .to_string()
     };
     let mut r = EasRequest {
-        user_agent: h("user-agent"),
+        user_agent: util::truncate_bytes(&h("user-agent"), 300).to_string(),
         content_type: h("content-type"),
         ..Default::default()
     };
@@ -222,17 +222,28 @@ pub fn client_ip(peer: SocketAddr, headers: &HeaderMap, s: &Settings) -> IpAddr 
     if !util::ip_in_any(&peer_ip, &s.security.trusted_proxies) {
         return peer_ip;
     }
-    let hv = headers
-        .get(s.security.real_ip_header.as_str())
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+    // A proxy may append a second header line instead of extending the first one; only the
+    // last entries are trustworthy, so all lines have to be read in order.
+    let all: Vec<&str> = headers
+        .get_all(s.security.real_ip_header.as_str())
+        .iter()
+        .map(|v| v.to_str().unwrap_or("invalid"))
+        .flat_map(|v| v.split(','))
+        .collect();
     // walk right-to-left skipping trusted proxies
-    for part in hv.split(',').rev() {
-        if let Ok(ip) = part.trim().parse::<IpAddr>() {
-            let ip = util::normalize(ip);
-            if !util::ip_in_any(&ip, &s.security.trusted_proxies) {
-                return ip;
-            }
+    for part in all.into_iter().rev() {
+        let part = part.trim();
+        let Some(ip) = part
+            .parse::<IpAddr>()
+            .ok()
+            .or_else(|| part.parse::<SocketAddr>().ok().map(|a| a.ip()))
+        else {
+            // everything left of an unreadable entry was supplied by the client
+            break;
+        };
+        let ip = util::normalize(ip);
+        if !util::ip_in_any(&ip, &s.security.trusted_proxies) {
+            return ip;
         }
     }
     peer_ip
@@ -280,23 +291,22 @@ pub fn normalize_login(user: &str, s: &Settings) -> Option<String> {
 /// Access policy checks shared by EAS and Autodiscover.
 pub fn user_allowed(login: &str, s: &Settings) -> bool {
     let sec = &s.security;
-    if sec
-        .blocked_users
-        .iter()
-        .any(|b| b.eq_ignore_ascii_case(login))
-    {
+    let login = s.canonical_login(login);
+    let listed = |list: &[String]| {
+        list.iter()
+            .any(|b| s.canonical_login(b.trim()).eq_ignore_ascii_case(&login))
+    };
+    if listed(&sec.blocked_users) {
         return false;
     }
-    if !sec.allowed_users.is_empty()
-        && !sec
-            .allowed_users
-            .iter()
-            .any(|b| b.eq_ignore_ascii_case(login))
-    {
+    if !sec.allowed_users.is_empty() && !listed(&sec.allowed_users) {
         return false;
     }
     if !s.general.allowed_domains.is_empty() {
-        let dom = login.split('@').nth(1).unwrap_or(&s.general.default_domain);
+        let dom = login
+            .rsplit_once('@')
+            .map(|(_, d)| d)
+            .unwrap_or(&s.general.default_domain);
         if !s
             .general
             .allowed_domains
@@ -307,6 +317,15 @@ pub fn user_allowed(login: &str, s: &Settings) -> bool {
         }
     }
     true
+}
+
+/// 429 with Retry-After.
+pub fn too_many(until: i64) -> Response {
+    let mut r = (StatusCode::TOO_MANY_REQUESTS, "Too many failed logins").into_response();
+    if let Ok(v) = HeaderValue::from_str(&(until - now()).max(1).to_string()) {
+        r.headers_mut().insert("Retry-After", v);
+    }
+    r
 }
 
 pub enum Reply {
@@ -402,63 +421,32 @@ pub async fn handler(
     let Some((login, password)) = basic_auth(&headers, &s) else {
         return unauthorized();
     };
-    let ip_key = format!("ip:{ip_s}");
-    let user_key = format!("user:{login}");
-    for k in [&ip_key, &user_key] {
-        if let Some(until) = app.auth.locked_until(k) {
-            app.metrics.auth_failure();
-            let mut r = (StatusCode::TOO_MANY_REQUESTS, "Too many failed logins").into_response();
-            if let Ok(v) = HeaderValue::from_str(&(until - now()).max(1).to_string()) {
-                r.headers_mut().insert("Retry-After", v);
-            }
-            return r;
-        }
-    }
     if !user_allowed(&login, &s) {
         tracing::warn!(user = %login, ip = %ip_s, "ActiveSync access denied by policy");
         return (StatusCode::FORBIDDEN, "Forbidden").into_response();
     }
-    let mut sess = app.session(&login, &password);
-    let cache_key = app.pool.key(&login, &password);
-    if !app.auth.is_cached(&cache_key) {
-        match sess.authenticate().await {
-            Ok(AuthResult::Ok) => {
-                app.auth.success(&user_key);
-                app.auth.cache_ok(cache_key, s.security.auth_cache_secs);
-            }
-            Ok(AuthResult::Denied) => {
-                app.metrics.auth_failure();
-                if s.security.log_auth_failures {
-                    tracing::warn!(target: "active_push::auth", "authentication failed user={login} ip={ip_s} service=activesync");
-                }
-                let max = s.security.auth_fail_max;
-                let w = s.security.auth_fail_window_secs;
-                let l = s.security.lockout_secs;
-                if app.auth.fail(&ip_key, max.saturating_mul(3), w, l) || app.auth.fail(&user_key, max, w, l) {
-                    tracing::warn!(user = %login, ip = %ip_s, "login locked out after repeated failures");
-                    db::audit(
-                        &app.db,
-                        "system",
-                        "lockout",
-                        &login,
-                        &ip_s,
-                        "repeated ActiveSync login failures",
-                    )
-                    .await;
-                }
-                return unauthorized();
-            }
-            Err(e) => {
-                tracing::error!(user = %login, "backend unavailable during authentication: {e:#}");
-                let mut r =
-                    (StatusCode::SERVICE_UNAVAILABLE, "Backend unavailable").into_response();
-                if let Ok(v) = HeaderValue::from_str(&s.sync.retry_after_secs.to_string()) {
-                    r.headers_mut().insert("Retry-After", v);
-                }
-                return r;
-            }
+    let unavailable = |secs: u64| {
+        let mut r = (StatusCode::SERVICE_UNAVAILABLE, "Backend unavailable").into_response();
+        if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
+            r.headers_mut().insert("Retry-After", v);
         }
-    }
+        r
+    };
+    let logins = [login.clone()];
+    let sess = match login::verify(&app, &s, &logins, &password, &ip, "activesync").await {
+        login::Outcome::Accepted(_, sess) => *sess,
+        login::Outcome::Denied => return unauthorized(),
+        login::Outcome::Locked(until) => {
+            app.metrics.auth_failure();
+            return too_many(until);
+        }
+        login::Outcome::Busy => return unavailable(5),
+        login::Outcome::Unavailable(e) => {
+            tracing::error!(user = %login, "backend unavailable during authentication: {e:#}");
+            return unavailable(s.sync.retry_after_secs);
+        }
+    };
+    let pool_key = sess.pool_key();
 
     if method == Method::OPTIONS {
         let mut r = StatusCode::OK.into_response();
@@ -509,9 +497,9 @@ pub async fn handler(
         .max_request_mb
         .saturating_mul(1024 * 1024)
         .min(usize::MAX as u64) as usize;
-    let body = match http_body_util::Limited::new(body, max_body).collect().await {
-        Ok(b) => b.to_bytes(),
-        Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "Request too large").into_response(),
+    let body = match util::read_body(body, max_body, std::time::Duration::from_secs(900)).await {
+        Ok(b) => b,
+        Err(code) => return code.into_response(),
     };
 
     let (dev, created) = match db::device_get_or_create(
@@ -544,6 +532,20 @@ pub async fn handler(
     }
     if dev.blocked != 0 {
         return (StatusCode::FORBIDDEN, "Device blocked").into_response();
+    }
+    // `jan` and `jan@default-domain` are the same mailbox: a block or wipe of one counts for both
+    if let Some(alias) = s.login_alias(&login) {
+        match db::device_get(&app.db, &req.device_id, &alias).await {
+            Ok(Some(a)) if a.blocked != 0 || db::wipe_pending(a.wipe_status) => {
+                tracing::warn!(user = %login, device = %req.device_id, alias = %alias, "device is blocked or being wiped under the other form of this login");
+                return (StatusCode::FORBIDDEN, "Device blocked").into_response();
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::error!("database error: {e:#}");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        }
     }
     if dev.approved == 0 {
         tracing::info!(user = %login, device = %req.device_id, "device awaiting approval");
@@ -649,7 +651,12 @@ pub async fn handler(
             tracing::error!(user = %login, device = %req.device_id, cmd = %req.cmd, "request failed: {e:#}");
             ctx.status = format!("error: {e}");
             let mut r = StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            if e.to_string().contains("IMAP") || e.to_string().contains("connect") {
+            if e.to_string().contains("IMAP authentication failed") {
+                // the password was changed or the account disabled since it was verified
+                app.auth.uncache(&pool_key);
+                app.pool.remove(&pool_key);
+                r = unauthorized();
+            } else if e.to_string().contains("IMAP") || e.to_string().contains("connect") {
                 r = StatusCode::SERVICE_UNAVAILABLE.into_response();
                 if let Ok(v) = HeaderValue::from_str(&s.sync.retry_after_secs.to_string()) {
                     r.headers_mut().insert("Retry-After", v);
@@ -767,16 +774,10 @@ fn provision_status_reply(cmd: &str, status: u32) -> Option<Element> {
 
 async fn dispatch(ctx: &mut Ctx, body: &[u8]) -> anyhow::Result<Reply> {
     // ---- provisioning enforcement
-    let wipe_pending = matches!(
-        ctx.dev.wipe_status,
-        db::WIPE_PENDING
-            | db::WIPE_REQUESTED
-            | db::WIPE_ACCOUNT_PENDING
-            | db::WIPE_ACCOUNT_REQUESTED
-    );
-    if ctx.s.provisioning.enabled
-        && (needs_provisioning(&ctx.req.cmd) || (wipe_pending && ctx.req.cmd != "Provision"))
-    {
+    // A requested wipe is enforced even when provisioning is switched off.
+    let wipe_pending = db::wipe_pending(ctx.dev.wipe_status);
+    let enforce = ctx.s.provisioning.enabled && needs_provisioning(&ctx.req.cmd);
+    if ctx.req.cmd != "Provision" && (wipe_pending || enforce) {
         let sent = ctx.req.policy_key;
         let current = ctx.dev.policy_key as u32;
         let policy_changed = !provision::policy_hash_matches(ctx);
@@ -894,6 +895,36 @@ mod tests {
         assert_eq!(r.cmd, "FolderSync");
         assert_eq!(r.ver(), 140);
         assert_eq!(r.policy_key, Some(123));
+    }
+
+    #[test]
+    fn real_ip_uses_the_last_untrusted_hop() {
+        let s = Settings::default();
+        let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let ip = |v: &[&str]| {
+            let mut h = HeaderMap::new();
+            for x in v {
+                h.append("X-Forwarded-For", HeaderValue::from_str(x).unwrap());
+            }
+            client_ip(peer, &h, &s).to_string()
+        };
+        assert_eq!(ip(&["9.9.9.9"]), "9.9.9.9");
+        assert_eq!(ip(&["1.1.1.1, 9.9.9.9"]), "9.9.9.9");
+        // second header line added by the proxy
+        assert_eq!(ip(&["1.1.1.1", "9.9.9.9"]), "9.9.9.9");
+        assert_eq!(ip(&["9.9.9.9:4444"]), "9.9.9.9");
+        // nothing left of garbage is trusted
+        assert_eq!(ip(&["1.1.1.1, garbage"]), "127.0.0.1");
+    }
+
+    #[test]
+    fn access_lists_know_both_login_forms() {
+        let mut s = Settings::default();
+        s.general.default_domain = "firma.pl".into();
+        s.security.blocked_users = vec!["jan@firma.pl".into(), "ewa".into()];
+        assert!(!user_allowed("jan", &s) && !user_allowed("jan@firma.pl", &s));
+        assert!(!user_allowed("ewa@firma.pl", &s));
+        assert!(user_allowed("jan@inna.pl", &s));
     }
 
     #[test]

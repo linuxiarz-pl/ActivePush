@@ -17,6 +17,31 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 
+/// Make untrusted text safe for a log line: no control characters (forged lines) and no `=`
+/// (forged `user=`/`ip=` fields that log parsers such as fail2ban would act on).
+pub fn log_safe(s: &str, max_chars: usize) -> String {
+    s.chars()
+        .take(max_chars)
+        .map(|c| match c {
+            '=' => ':',
+            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => ' ',
+            c => c,
+        })
+        .collect()
+}
+
+/// Network that login failures are counted for: the address itself for IPv4, the /64 for
+/// IPv6 (one subscriber controls all 2^64 addresses of it).
+pub fn net_key(ip: &IpAddr) -> String {
+    match normalize(*ip) {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            let net = u128::from(v6) & (u128::MAX << 64);
+            format!("{}/64", std::net::Ipv6Addr::from(net))
+        }
+    }
+}
+
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     use subtle::ConstantTimeEq;
     a.len() == b.len() && bool::from(a.ct_eq(b))
@@ -79,6 +104,38 @@ pub fn ip_in_any(ip: &IpAddr, nets: &[String]) -> bool {
     nets.iter()
         .filter_map(|n| Cidr::parse(n))
         .any(|c| c.contains(ip))
+}
+
+/// Read a request body with a size limit, an idle limit (30 s without data) and a total time
+/// limit, so slow senders cannot hold connections open.
+pub async fn read_body(
+    body: axum::body::Body,
+    max: usize,
+    total: std::time::Duration,
+) -> Result<bytes::Bytes, axum::http::StatusCode> {
+    use axum::http::StatusCode;
+    use http_body_util::BodyExt;
+    let idle = std::time::Duration::from_secs(30).min(total);
+    let mut body = std::pin::pin!(http_body_util::Limited::new(body, max));
+    let mut out = bytes::BytesMut::new();
+    let read = async {
+        loop {
+            match tokio::time::timeout(idle, body.frame()).await {
+                Err(_) => return Err(StatusCode::REQUEST_TIMEOUT),
+                Ok(None) => return Ok(()),
+                Ok(Some(Err(_))) => return Err(StatusCode::PAYLOAD_TOO_LARGE),
+                Ok(Some(Ok(f))) => {
+                    if let Ok(d) = f.into_data() {
+                        out.extend_from_slice(&d);
+                    }
+                }
+            }
+        }
+    };
+    tokio::time::timeout(total, read)
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)??;
+    Ok(out.freeze())
 }
 
 pub fn html_escape(s: &str) -> String {
@@ -171,7 +228,8 @@ pub fn html_to_text(html: &str) -> String {
             continue;
         }
         if bytes[i] == b'&' {
-            if let Some(semi) = html[i..].find(';').filter(|s| *s < 10) {
+            // only look a few bytes ahead: searching the whole rest for every '&' is quadratic
+            if let Some(semi) = bytes[i..].iter().take(10).position(|b| *b == b';') {
                 let ent = &html[i + 1..i + semi];
                 let rep = match ent {
                     "nbsp" => Some(' '),
@@ -250,7 +308,10 @@ mod tests {
 
     #[test]
     fn html_to_text_skips_unicode_script_safely() {
-        assert_eq!(html_to_text("<p>A</p><script>const x='zażółć';</script><p>B</p>"), "A\nB");
+        assert_eq!(
+            html_to_text("<p>A</p><script>const x='zażółć';</script><p>B</p>"),
+            "A\nB"
+        );
     }
 
     #[test]
@@ -270,6 +331,27 @@ mod tests {
     fn html2text() {
         let t = html_to_text("<html><head><style>x{}</style></head><body><p>Hello&nbsp;<b>World</b></p><br>a &amp; b</body></html>");
         assert_eq!(t, "Hello World\n\na & b");
+    }
+
+    #[test]
+    fn unterminated_entities_are_linear() {
+        let t = std::time::Instant::now();
+        assert_eq!(html_to_text(&"&".repeat(2_000_000)).len(), 2_000_000);
+        assert!(t.elapsed().as_secs() < 5);
+    }
+
+    #[test]
+    fn log_fields_cannot_be_forged() {
+        let s = log_safe("x\nauthentication failed user=a ip=1.2.3.4 service=", 120);
+        assert!(!s.contains('\n') && !s.contains('='));
+    }
+
+    #[test]
+    fn ipv6_counts_per_subnet() {
+        let k = |s: &str| net_key(&s.parse().unwrap());
+        assert_eq!(k("2001:db8:1:2::1"), k("2001:db8:1:2:ffff::9"));
+        assert_ne!(k("2001:db8:1:2::1"), k("2001:db8:1:3::1"));
+        assert_eq!(k("::ffff:10.1.2.3"), "10.1.2.3");
     }
 
     #[test]

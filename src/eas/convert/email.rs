@@ -92,20 +92,18 @@ pub fn uid_from_global_obj_id(b64: &str) -> Option<String> {
 }
 
 fn conversation_id(subject: &str) -> Vec<u8> {
-    let s = subject.trim();
-    let mut t = s;
-    loop {
-        let l = t.to_ascii_lowercase();
-        let stripped = [
-            "re:", "fw:", "fwd:", "aw:", "odp:", "pd:", "wg:", "sv:", "tr:",
-        ]
-        .iter()
-        .find(|p| l.starts_with(*p))
-        .map(|p| t[p.len()..].trim_start());
-        match stripped {
-            Some(n) => t = n,
-            None => break,
-        }
+    const PREFIXES: [&str; 9] = [
+        "re:", "fw:", "fwd:", "aw:", "odp:", "pd:", "wg:", "sv:", "tr:",
+    ];
+    let mut t = subject.trim();
+    for _ in 0..50 {
+        let Some(p) = PREFIXES
+            .iter()
+            .find(|p| t.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p)))
+        else {
+            break;
+        };
+        t = t[p.len()..].trim_start();
     }
     use md5::{Digest, Md5};
     Md5::digest(t.to_lowercase().as_bytes()).to_vec()
@@ -392,6 +390,9 @@ fn has_real_html(msg: &mail_parser::Message) -> bool {
         .any(|p| matches!(p.body, PartType::Html(_)))
 }
 
+/// Invitations are a few kilobytes; larger calendar parts stay ordinary attachments.
+const MAX_INVITATION: usize = 1024 * 1024;
+
 fn find_calendar_part(msg: &mail_parser::Message) -> Option<String> {
     for part in msg.parts.iter() {
         let ct = part.content_type();
@@ -403,6 +404,9 @@ fn find_calendar_part(msg: &mail_parser::Message) -> Option<String> {
                         .unwrap_or(false)
             })
             .unwrap_or(false);
+        if is_cal && part.contents().len() > MAX_INVITATION {
+            return None;
+        }
         if is_cal {
             if let Some(t) = part.text_contents() {
                 return Some(t.to_string());

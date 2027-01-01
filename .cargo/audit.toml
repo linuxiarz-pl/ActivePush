@@ -1,0 +1,9 @@
+# Reviewed for 0.1.14; check again with every dependency update.
+[advisories]
+ignore = [
+    # SQLite reads uninitialised memory when somebody swaps the -wal file of an opened database.
+    # Needs write access to /var/lib/active-push (0700). sqlx 0.9 does not allow
+    # libsqlite3-sys >= 0.39 yet.
+    "RUSTSEC-2026-0459",
+]
+# chrono and chrono-tz are reported as unmaintained (warnings only, no known vulnerability).

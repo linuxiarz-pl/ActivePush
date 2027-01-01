@@ -78,7 +78,12 @@ DAV paths accept `%u` (login), `%l` (local part) and `%d` (domain).
 - `security.trusted_proxies`, `security.real_ip_header` - real client IP behind a proxy.
 - `security.eas_allowed_networks`, `panel.allowed_networks` - network allow lists.
 - `security.allowed_users`, `blocked_users`, `blocked_device_types`, `require_device_approval`.
-- `security.auth_cache_secs` - successful login cache (HMAC with a random per-process key, never the password).
+- `security.auth_cache_secs` - successful login cache (HMAC with a random per-process key, never the password). Also
+  the longest time an old password works after a change.
+- `security.allow_insecure_backends` - accept backends on other hosts without TLS or certificate verification.
+- `sync.max_mail_mb` - larger messages are synchronised as headers with a notice (default 100, 1..200).
+- `panel.session_ttl_minutes` (idle), `panel.session_max_hours` (absolute, default 12).
+- `smtp.sendmail_path` - only with `active-push config apply`, not in the panel.
 - `smtp.enforce_from` - sender always equals the account address.
 - `sync.loop_detection` - detects devices replaying an old SyncKey (shrinks the window, reported in the panel).
 - `imap.pool_*` - pool of authenticated IMAP connections reused between requests.

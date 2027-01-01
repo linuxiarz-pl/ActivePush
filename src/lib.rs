@@ -15,6 +15,7 @@ pub mod probe;
 pub mod push;
 pub mod server;
 pub mod tls;
+pub mod totp;
 pub mod util;
 pub mod wbxml;
 pub mod xmltree;

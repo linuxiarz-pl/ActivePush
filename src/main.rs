@@ -116,6 +116,11 @@ enum AdminCmd {
         #[arg(long)]
         username: Option<String>,
     },
+    /// Switch off two-factor login (lost phone) and revoke all sessions.
+    DisableTotp {
+        #[arg(long)]
+        username: String,
+    },
     /// Revoke all panel sessions.
     LogoutAll,
     Status,
@@ -245,6 +250,11 @@ async fn run(cli: Cli) -> Result<()> {
                 let pw = read_password("New password (min. 12 characters): ")?;
                 let u = admin::cli_reset_password(&app, username.as_deref(), &pw).await?;
                 println!("Password for {u} changed; all panel sessions were revoked.");
+                Ok(())
+            }
+            AdminCmd::DisableTotp { username } => {
+                admin::cli_disable_totp(&app, &username).await?;
+                println!("Two-factor login of {username} switched off; sessions were revoked.");
                 Ok(())
             }
             AdminCmd::LogoutAll => {
@@ -394,6 +404,12 @@ async fn serve(app: Arc<App>) -> Result<()> {
             boot.admin_listen
         );
     }
+    if !boot.eas_listen.ip().is_loopback() && boot.eas_tls.is_none() {
+        tracing::warn!(
+            "ActiveSync listens on {} without TLS - passwords are readable on that network; use a TLS reverse proxy on a loopback or private address, or ACTIVE_PUSH_EAS_TLS_CERT/KEY",
+            boot.eas_listen
+        );
+    }
     let admin_tls = match &boot.admin_tls {
         Some((c, k)) => Some(tls::server_config(c, k)?),
         None => None,
@@ -418,6 +434,9 @@ async fn serve(app: Arc<App>) -> Result<()> {
         carddav = s.carddav.enabled,
         "ActivePush started"
     );
+    for b in s.insecure_backends() {
+        tracing::warn!("passwords are sent unprotected to {b}");
+    }
     let has_admin: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM admins")
         .fetch_one(&app.db)
         .await?;
@@ -443,7 +462,7 @@ async fn serve(app: Arc<App>) -> Result<()> {
                 .evict_idle(Duration::from_secs(s.imap.pool_idle_secs));
             bg.auth.housekeeping();
             bg.metrics.prune();
-            if n % 5 == 0 {
+            if n.is_multiple_of(5) {
                 bg.metrics.flush_hour(&bg.db).await;
             }
             if n % 60 == 1 {
@@ -461,6 +480,7 @@ async fn serve(app: Arc<App>) -> Result<()> {
         public_router(app.clone()),
         eas_tls,
         shutdown.clone(),
+        20_000,
     ));
     let adm = tokio::spawn(server::serve(
         "panel",
@@ -468,6 +488,7 @@ async fn serve(app: Arc<App>) -> Result<()> {
         admin::router(app.clone()),
         admin_tls,
         shutdown.clone(),
+        256,
     ));
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;

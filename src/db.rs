@@ -154,6 +154,13 @@ pub const WIPE_ACCOUNT_PENDING: i64 = 16;
 pub const WIPE_ACCOUNT_REQUESTED: i64 = 32;
 pub const WIPE_ACCOUNT_WIPED: i64 = 64;
 
+pub fn wipe_pending(status: i64) -> bool {
+    matches!(
+        status,
+        WIPE_PENDING | WIPE_REQUESTED | WIPE_ACCOUNT_PENDING | WIPE_ACCOUNT_REQUESTED
+    )
+}
+
 pub async fn device_get_or_create(
     db: &Db,
     device_id: &str,
@@ -299,7 +306,8 @@ pub async fn device_set_field(
         DeviceField::Notes => "notes",
     };
     let sql = format!("UPDATE devices SET {col} = ? WHERE id = ?");
-    let q = sqlx::query(&sql);
+    // `col` comes from the match above, never from input
+    let q = sqlx::query(sqlx::AssertSqlSafe(sql));
     let q = match (value, text) {
         (Some(v), _) => q.bind(v),
         (None, Some(t)) => q.bind(t.to_string()),
@@ -348,12 +356,15 @@ pub async fn device_request_wipe(db: &Db, id: i64, by: &str, account_only: bool)
 }
 
 pub async fn device_wipe_done(db: &Db, id: i64, status: i64) -> Result<()> {
-    let r = sqlx::query("UPDATE devices SET wipe_status = ?, wipe_completed_at = ? WHERE id = ?")
-        .bind(status)
-        .bind(now())
-        .bind(id)
-        .execute(db)
-        .await?;
+    // a wiped device stays blocked until an administrator releases it
+    let r = sqlx::query(
+        "UPDATE devices SET wipe_status = ?, wipe_completed_at = ?, blocked = 1 WHERE id = ?",
+    )
+    .bind(status)
+    .bind(now())
+    .bind(id)
+    .execute(db)
+    .await?;
     if r.rows_affected() == 0 {
         return Err(anyhow::anyhow!("device {id} not found"));
     }
@@ -381,10 +392,11 @@ pub async fn device_reset_states(db: &Db, id: i64) -> Result<()> {
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    let r = sqlx::query("UPDATE devices SET ping_folders = '', last_sync_request = '' WHERE id = ?")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+    let r =
+        sqlx::query("UPDATE devices SET ping_folders = '', last_sync_request = '' WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
     if r.rows_affected() == 0 {
         return Err(anyhow::anyhow!("device {id} not found"));
     }
@@ -665,15 +677,16 @@ pub async fn folder_stats(db: &Db, dev: i64) -> Result<Vec<FolderStat>> {
 // ------------------------------------------------------------------ audit
 
 pub async fn audit(db: &Db, actor: &str, action: &str, target: &str, ip: &str, details: &str) {
+    let clip = |s: &str| crate::util::truncate_bytes(s, 1000).to_string();
     let _ = sqlx::query(
         "INSERT INTO audit_log (ts, actor, action, target, ip, details) VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(now())
-    .bind(actor)
+    .bind(clip(actor))
     .bind(action)
-    .bind(target)
-    .bind(ip)
-    .bind(details)
+    .bind(clip(target))
+    .bind(clip(ip))
+    .bind(clip(details))
     .execute(db)
     .await;
 }

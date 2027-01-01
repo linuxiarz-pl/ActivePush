@@ -19,10 +19,20 @@ pub async fn serve(
     router: Router,
     tls: Option<Arc<rustls::ServerConfig>>,
     shutdown: CancellationToken,
+    max_connections: usize,
 ) {
     let acceptor = tls.map(tokio_rustls::TlsAcceptor::from);
     let mut conns = JoinSet::new();
+    let slots = Arc::new(tokio::sync::Semaphore::new(max_connections));
     loop {
+        // at the limit new connections wait in the kernel backlog
+        let slot = tokio::select! {
+            s = slots.clone().acquire_owned() => match s {
+                Ok(s) => s,
+                Err(_) => break,
+            },
+            _ = shutdown.cancelled() => break,
+        };
         let (stream, peer) = tokio::select! {
             r = listener.accept() => match r {
                 Ok(x) => x,
@@ -41,6 +51,7 @@ pub async fn serve(
         let acceptor = acceptor.clone();
         let stop = shutdown.clone();
         conns.spawn(async move {
+            let _slot = slot;
             let hyper_svc = TowerToHyperService::new(svc);
             let mut builder = Builder::new(TokioExecutor::new());
             builder

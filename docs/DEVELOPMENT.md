@@ -55,13 +55,15 @@ sudo apt install dovecot-imapd           # any dovecot >= 2.3
 pip install radicale aiosmtpd
 ./dev.sh backends                        # Dovecot :11143, Radicale :15232, SMTP sink :12525
 ./dev.sh seed && ./dev.sh                # ActivePush :8081 / panel :9091
+python3 tools/dev/seed-backends.py       # folders, events and contact the e2e test expects (once)
 ./dev.sh e2e                             # test of every command against live backends
 ```
 
 Test accounts: `jan`, `anna`, `biuro`, `kasia` `@test.local`, password `Test-Password-123`.
 
 `./dev.sh lint` - rustfmt, clippy `-D warnings`, JS syntax check and WBXML tag name check
-(`scripts/check-wbxml-names.py`). `./dev.sh test` - unit tests (WBXML, IMAP tokenizer, UTF-7, calendar/contact/
+(`scripts/check-wbxml-names.py`). `./dev.sh test` - security regression tests
+(`tests/security.rs`) and unit tests (WBXML, IMAP tokenizer, UTF-7, calendar/contact/
 task conversions, time zones, query parser, CIDR, MIME).
 
 Protocol debugging: add the login to **ActiveSync -> Logging -> Debug users**; decoded WBXML of requests and

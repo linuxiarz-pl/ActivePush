@@ -23,6 +23,9 @@ const WITH_ATTRIBUTES: u8 = 0x80;
 /// Hard limits protecting the decoder against hostile input.
 const MAX_DEPTH: usize = 64;
 const MAX_ELEMENTS: usize = 500_000;
+/// Decoded text may exceed the size of the document by at most this much. A two byte string
+/// table reference can otherwise repeat a megabyte of text without limit.
+const TEXT_SLACK: usize = 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum WbxmlError {
@@ -338,9 +341,27 @@ fn write_mb_u32(out: &mut Vec<u8>, mut v: u32) {
 struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
+    /// Bytes of decoded text still allowed (see [`TEXT_SLACK`]).
+    budget: usize,
 }
 
 impl<'a> Reader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Reader {
+            data,
+            pos: 0,
+            budget: data.len().saturating_add(TEXT_SLACK),
+        }
+    }
+
+    fn spend(&mut self, n: usize) -> Result<(), WbxmlError> {
+        self.budget = self
+            .budget
+            .checked_sub(n)
+            .ok_or(WbxmlError::Invalid("decoded text too large"))?;
+        Ok(())
+    }
+
     fn byte(&mut self) -> Result<u8, WbxmlError> {
         let b = *self.data.get(self.pos).ok_or(WbxmlError::Eof)?;
         self.pos += 1;
@@ -387,7 +408,7 @@ impl<'a> Reader<'a> {
 }
 
 pub fn decode(data: &[u8]) -> Result<Element, WbxmlError> {
-    let mut r = Reader { data, pos: 0 };
+    let mut r = Reader::new(data);
     let _version = r.byte()?;
     let _public_id = r.mb_u32()?;
     let _charset = r.mb_u32()?;
@@ -464,6 +485,8 @@ fn decode_element(
                     .get(off..)
                     .ok_or(WbxmlError::Invalid("bad string table offset"))?;
                 let end = rest.iter().position(|b| *b == 0).unwrap_or(rest.len());
+                // also pays for the scan, so repeated references cannot burn CPU
+                r.spend(end + 1)?;
                 text.get_or_insert_with(Vec::new)
                     .extend_from_slice(&rest[..end]);
             }
@@ -472,6 +495,7 @@ fn decode_element(
                 let cp = r.mb_u32()?;
                 if let Some(c) = char::from_u32(cp) {
                     let mut b = [0u8; 4];
+                    r.spend(c.len_utf8())?;
                     text.get_or_insert_with(Vec::new)
                         .extend_from_slice(c.encode_utf8(&mut b).as_bytes());
                 }
@@ -533,7 +557,7 @@ mod tests {
         for v in [0u32, 1, 127, 128, 300, 16383, 16384, 1 << 28, u32::MAX] {
             let mut out = vec![];
             write_mb_u32(&mut out, v);
-            let mut r = Reader { data: &out, pos: 0 };
+            let mut r = Reader::new(&out);
             assert_eq!(r.mb_u32().unwrap(), v);
         }
     }
@@ -546,6 +570,23 @@ mod tests {
                 assert!(seen.insert(*c), "duplicate token {c:#x} on page {p}");
             }
         }
+    }
+
+    #[test]
+    fn string_table_cannot_amplify() {
+        let n = 1_000_000u32;
+        let mut b = vec![0x03, 0x01, 0x6a];
+        write_mb_u32(&mut b, n);
+        b.extend(std::iter::repeat_n(b'A', n as usize));
+        b.push(0x45);
+        let mut small = b.clone();
+        small.extend([STR_T, 0, END]);
+        assert_eq!(decode(&small).unwrap().text_value().len(), n as usize);
+        for _ in 0..400 {
+            b.extend([STR_T, 0]);
+        }
+        b.push(END);
+        assert!(decode(&b).is_err());
     }
 
     #[test]

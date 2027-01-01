@@ -239,14 +239,18 @@ pub async fn folder_change(ctx: &mut Ctx, req: Option<Element>) -> Result<Reply>
                     Some(v) => match u8::try_from(v) {
                         Ok(v @ 12..=15) => v,
                         _ => {
-                            return Ok(Element::new(&root)
-                                .with_text("FolderHierarchy:Status", "10"));
+                            return Ok(
+                                Element::new(&root).with_text("FolderHierarchy:Status", "10")
+                            );
                         }
                     },
                 };
                 let kind = Kind::from_type(ftype);
                 let parent_ok = match kind {
-                    Kind::Mail => parent.as_ref().map(|p| p.kind() == Kind::Mail).unwrap_or(true),
+                    Kind::Mail => parent
+                        .as_ref()
+                        .map(|p| p.kind() == Kind::Mail)
+                        .unwrap_or(true),
                     _ => parent.is_none(),
                 };
                 if !parent_ok {
@@ -308,16 +312,17 @@ pub async fn folder_change(ctx: &mut Ctx, req: Option<Element>) -> Result<Reply>
                         return Ok(Element::new(&root).with_text("FolderHierarchy:Status", "5"));
                     }
                     let parent_ok = match folder.kind() {
-                        Kind::Mail => parent.as_ref().map(|p| p.kind() == Kind::Mail).unwrap_or(true),
+                        Kind::Mail => parent
+                            .as_ref()
+                            .map(|p| p.kind() == Kind::Mail)
+                            .unwrap_or(true),
                         _ => parent.is_none(),
                     };
                     if !parent_ok {
                         return Ok(Element::new(&root).with_text("FolderHierarchy:Status", "5"));
                     }
                     if st.folders.iter().any(|(other_sid, (p, n, _))| {
-                        other_sid != &sid
-                            && p == &parent_sid
-                            && n.eq_ignore_ascii_case(clean_name)
+                        other_sid != &sid && p == &parent_sid && n.eq_ignore_ascii_case(clean_name)
                     }) {
                         return Ok(Element::new(&root).with_text("FolderHierarchy:Status", "2"));
                     }

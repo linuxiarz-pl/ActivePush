@@ -349,17 +349,12 @@ pub async fn search(ctx: &mut Ctx, req: Option<Element>) -> Result<Reply> {
                 };
                 let cid = super::folders::short_id(ctx, &f.id).await?;
                 let sid = server_id(ctx, &cid, &f.id, &uid.to_string()).await?;
-                let conv = super::convert::email::to_eas(
-                    &m,
-                    &super::convert::email::MailContext {
-                        collection: &cid,
-                        ver: ctx.req.ver(),
-                        opts: &opts,
-                        default_tz: ctx.s.timezone(),
-                    },
-                );
+                let raw = crate::backend::RawItem::Mail(m);
+                let Some(app) = super::sync::convert_raw(ctx, &cid, Kind::Mail, &raw, &opts) else {
+                    continue;
+                };
                 let mut props = Element::new("Search:Properties");
-                props.children = conv.app.children;
+                props.children = app.children;
                 st.push(
                     Element::new("Search:Result")
                         .with_text("AirSync:Class", "Email")

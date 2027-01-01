@@ -265,6 +265,8 @@ pub struct SyncSettings {
     /// SYNC_CONFLICT_DEFAULT: true = server wins (overwrite PIM), false = client wins.
     pub server_wins: bool,
     pub max_attachment_mb: u64,
+    /// Larger messages are synchronised as headers with a short notice.
+    pub max_mail_mb: u64,
     pub max_request_mb: u64,
     /// Hanging Sync (Wait / HeartbeatInterval) bounds in seconds.
     pub heartbeat_min: u64,
@@ -286,6 +288,7 @@ impl Default for SyncSettings {
             filter_time_max: 0,
             server_wins: true,
             max_attachment_mb: 50,
+            max_mail_mb: 100,
             max_request_mb: 60,
             heartbeat_min: 60,
             heartbeat_max: 3540,
@@ -564,6 +567,8 @@ pub struct Security {
     pub log_auth_failures: bool,
     /// Successful credentials are cached (HMAC only, never plaintext) for this many seconds.
     pub auth_cache_secs: u64,
+    /// Accept backends on other hosts without TLS or certificate verification.
+    pub allow_insecure_backends: bool,
 }
 
 impl Default for Security {
@@ -581,6 +586,7 @@ impl Default for Security {
             blocked_device_types: vec![],
             log_auth_failures: true,
             auth_cache_secs: 300,
+            allow_insecure_backends: false,
         }
     }
 }
@@ -615,7 +621,10 @@ impl Default for Logging {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Panel {
+    /// A session ends after this many minutes without activity ...
     pub session_ttl_minutes: u64,
+    /// ... and at the latest this many hours after the login.
+    pub session_max_hours: u64,
     /// Bearer token for /metrics (Prometheus). Empty = metrics endpoint disabled. Secret.
     pub prometheus_token: String,
     /// Remove devices not seen for this many days (0 = never) - like `z-push-admin -a fixstates`.
@@ -628,6 +637,7 @@ impl Default for Panel {
     fn default() -> Self {
         Panel {
             session_ttl_minutes: 480,
+            session_max_hours: 12,
             prometheus_token: String::new(),
             device_inactive_days: 180,
             allowed_networks: vec![],
@@ -720,14 +730,15 @@ impl Settings {
                 return Err("Policy name cannot be empty".into());
             }
             if name != p.name {
-                return Err(format!("Policy name cannot have leading/trailing whitespace: '{}'", p.name));
+                return Err(format!(
+                    "Policy name cannot have leading/trailing whitespace: '{}'",
+                    p.name
+                ));
             }
             if !policy_names.insert(name) {
                 return Err(format!("Duplicate policy name: {name}"));
             }
-            if p.maxattsize < -1
-                || p.maxemailbodytruncsize < -1
-                || p.maxemailhtmlbodytruncsize < -1
+            if p.maxattsize < -1 || p.maxemailbodytruncsize < -1 || p.maxemailhtmlbodytruncsize < -1
             {
                 return Err(format!("Policy '{name}' has a byte limit below -1"));
             }
@@ -741,7 +752,9 @@ impl Settings {
                 return Err(format!("Policy '{name}': maxemailagefilter must be 0..5"));
             }
             if p.maxcalagefilter != 0 && !(4..=7).contains(&p.maxcalagefilter) {
-                return Err(format!("Policy '{name}': maxcalagefilter must be 0 or 4..7"));
+                return Err(format!(
+                    "Policy '{name}': maxcalagefilter must be 0 or 4..7"
+                ));
             }
         }
         if self.provisioning.default_policy.trim() != self.provisioning.default_policy {
@@ -757,10 +770,15 @@ impl Settings {
                 return Err("Policy assignment username cannot be empty".into());
             }
             if user != a.username {
-                return Err(format!("Policy assignment username has leading/trailing whitespace: '{}'", a.username));
+                return Err(format!(
+                    "Policy assignment username has leading/trailing whitespace: '{}'",
+                    a.username
+                ));
             }
             if a.policy.trim() != a.policy {
-                return Err(format!("Policy assignment for '{user}' has whitespace around the policy name"));
+                return Err(format!(
+                    "Policy assignment for '{user}' has whitespace around the policy name"
+                ));
             }
             if !assigned_users.insert(user.to_ascii_lowercase()) {
                 return Err(format!("Duplicate policy assignment for user: {user}"));
@@ -774,6 +792,12 @@ impl Settings {
         }
         if self.sync.max_items == 0 || self.sync.max_items > 2000 {
             return Err("sync.max_items must be 1..2000".into());
+        }
+        if !(1..=200).contains(&self.sync.max_mail_mb) {
+            return Err("sync.max_mail_mb must be 1..200".into());
+        }
+        if !(1..=720).contains(&self.panel.session_max_hours) {
+            return Err("panel.session_max_hours must be 1..720".into());
         }
         if self.sync.filter_time_max > 7 {
             return Err("sync.filter_time_max must be 0..7".into());
@@ -801,12 +825,93 @@ impl Settings {
         Ok(())
     }
 
+    /// Full form of a login: many IMAP servers accept both `jan` and `jan@example.com` for one
+    /// mailbox, so access lists, policies and lockouts must treat them as the same account.
+    pub fn canonical_login(&self, login: &str) -> String {
+        let l = login.to_lowercase();
+        let d = self.general.default_domain.trim();
+        if l.contains('@') || d.is_empty() {
+            l
+        } else {
+            format!("{l}@{}", d.to_lowercase())
+        }
+    }
+
+    /// The other form a device could use for the same mailbox, if there is one.
+    pub fn login_alias(&self, login: &str) -> Option<String> {
+        let d = self.general.default_domain.trim().to_lowercase();
+        if d.is_empty() || self.general.login_format != LoginFormat::AsGiven {
+            return None;
+        }
+        match login.rsplit_once('@') {
+            Some((l, dom)) => dom.eq_ignore_ascii_case(&d).then(|| l.to_string()),
+            None => Some(format!("{login}@{d}")),
+        }
+    }
+
+    /// Backends on other hosts that would receive passwords without an authenticated TLS
+    /// connection.
+    pub fn insecure_backends(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        let mut check = |name: &str, host: &str, tls: TlsMode, verify: bool| {
+            if is_loopback_host(host) {
+                return;
+            }
+            if tls == TlsMode::None {
+                v.push(format!("{name} ({host}) without encryption"));
+            } else if !verify {
+                v.push(format!("{name} ({host}) without certificate verification"));
+            }
+        };
+        check(
+            "IMAP",
+            &self.imap.host,
+            self.imap.security,
+            self.imap.verify_tls,
+        );
+        if self.smtp.method == SendMethod::Smtp && self.smtp.auth != SmtpAuth::None {
+            check(
+                "SMTP",
+                &self.smtp.host,
+                self.smtp.security,
+                self.smtp.verify_tls,
+            );
+        }
+        for (name, on, url, verify) in [
+            (
+                "CalDAV",
+                self.caldav.enabled,
+                &self.caldav.base_url,
+                self.caldav.verify_tls,
+            ),
+            (
+                "CardDAV",
+                self.carddav.enabled,
+                &self.carddav.base_url,
+                self.carddav.verify_tls,
+            ),
+        ] {
+            if let (true, Ok(u)) = (on, url::Url::parse(url)) {
+                let tls = if u.scheme() == "https" {
+                    TlsMode::Tls
+                } else {
+                    TlsMode::None
+                };
+                check(name, u.host_str().unwrap_or(""), tls, verify);
+            }
+        }
+        v
+    }
+
     pub fn policy_for(&self, user: &str) -> &Policy {
         let name = self
             .provisioning
             .user_policies
             .iter()
-            .find(|u| u.username.eq_ignore_ascii_case(user))
+            .find(|u| {
+                self.canonical_login(&u.username)
+                    .eq_ignore_ascii_case(&self.canonical_login(user))
+            })
             .map(|u| u.policy.as_str())
             .unwrap_or(&self.provisioning.default_policy);
         self.provisioning
@@ -859,8 +964,24 @@ impl Settings {
         let s: Settings =
             serde_json::from_value(incoming).map_err(|e| format!("Invalid settings: {e}"))?;
         s.validate()?;
+        // Checked when settings are saved, not when they are loaded: an existing installation
+        // must still start after an upgrade (it logs a warning instead).
+        let insecure = s.insecure_backends();
+        if !insecure.is_empty() && !s.security.allow_insecure_backends {
+            return Err(format!(
+                "Passwords would be sent unprotected: {}. Enable TLS with certificate verification, or set security.allow_insecure_backends if the network is trusted",
+                insecure.join(", ")
+            ));
+        }
         Ok(s)
     }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_matches(['[', ']']);
+    h.eq_ignore_ascii_case("localhost")
+        || h.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| crate::util::normalize(ip).is_loopback())
 }
 
 fn json_merge(base: &mut serde_json::Value, patch: serde_json::Value) {
@@ -926,6 +1047,39 @@ mod tests {
     #[test]
     fn defaults_validate() {
         Settings::default().validate().unwrap();
+    }
+
+    #[test]
+    fn insecure_backends_need_consent() {
+        let j = |v: serde_json::Value| Settings::default().merge_update(v);
+        use serde_json::json;
+        assert!(j(json!({"imap": {"host": "localhost"}})).is_ok());
+        assert!(j(json!({"imap": {"host": "mail.x.pl"}})).is_err());
+        assert!(j(json!({"imap": {"host": "mail.x.pl", "security": "tls"}})).is_ok());
+        assert!(
+            j(json!({"imap": {"host": "mail.x.pl", "security": "tls", "verify_tls": false}}))
+                .is_err()
+        );
+        // the SMTP default does not verify certificates
+        assert!(j(json!({"smtp": {"host": "mail.x.pl"}})).is_err());
+        assert!(j(json!({"smtp": {"host": "mail.x.pl", "verify_tls": true}})).is_ok());
+        assert!(j(json!({"caldav": {"enabled": true, "base_url": "http://dav.x.pl"}})).is_err());
+        assert!(j(
+            json!({"imap": {"host": "mail.x.pl"}, "security": {"allow_insecure_backends": true}})
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn login_forms() {
+        let mut s = Settings::default();
+        assert_eq!(s.canonical_login("Jan"), "jan");
+        assert_eq!(s.login_alias("jan"), None);
+        s.general.default_domain = "firma.pl".into();
+        assert_eq!(s.canonical_login("Jan"), "jan@firma.pl");
+        assert_eq!(s.login_alias("jan").as_deref(), Some("jan@firma.pl"));
+        assert_eq!(s.login_alias("jan@firma.pl").as_deref(), Some("jan"));
+        assert_eq!(s.login_alias("jan@inna.pl"), None);
     }
 
     #[test]

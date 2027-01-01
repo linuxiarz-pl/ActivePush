@@ -26,6 +26,7 @@ use sqlx::Row;
 use crate::app::App;
 use crate::backend::dav::DavKind;
 use crate::db::{self, DeviceField};
+use crate::metrics::{Limit, Reserve};
 use crate::util::{self, now, sha256_hex};
 
 const SESSION_COOKIE: &str = "ap_session";
@@ -59,6 +60,14 @@ pub fn hash_password(pw: &str) -> anyhow::Result<String> {
 pub fn verify_password(pw: &str, hash: &str) -> bool {
     PasswordHash::new(hash)
         .map(|h| Argon2::default().verify_password(pw.as_bytes(), &h).is_ok())
+        .unwrap_or(false)
+}
+
+/// argon2 takes tens of milliseconds of CPU; keep it off the async worker threads.
+async fn verify_password_async(pw: &str, hash: &str) -> bool {
+    let (pw, hash) = (pw.to_string(), hash.to_string());
+    tokio::task::spawn_blocking(move || verify_password(&pw, &hash))
+        .await
         .unwrap_or(false)
 }
 
@@ -97,12 +106,12 @@ fn cookie_token(h: &HeaderMap) -> Option<String> {
 }
 
 fn session_ttl_secs(app: &App) -> i64 {
-    app.settings()
-        .panel
-        .session_ttl_minutes
-        .max(5)
-        .saturating_mul(60)
-        .min(i64::MAX as u64) as i64
+    let s = app.settings();
+    (s.panel.session_ttl_minutes.clamp(5, 525_600) as i64 * 60).min(session_max_secs(app))
+}
+
+fn session_max_secs(app: &App) -> i64 {
+    app.settings().panel.session_max_hours.clamp(1, 720) as i64 * 3600
 }
 
 async fn load_session(app: &App, h: &HeaderMap) -> anyhow::Result<Option<AdminSession>> {
@@ -111,22 +120,24 @@ async fn load_session(app: &App, h: &HeaderMap) -> anyhow::Result<Option<AdminSe
     };
     let th = sha256_hex(tok.as_bytes());
     let Some(r) = sqlx::query(
-        "SELECT s.admin_id, s.csrf, a.username FROM admin_sessions s JOIN admins a ON a.id = s.admin_id WHERE s.token_hash = ? AND s.expires_at > ?",
+        "SELECT s.admin_id, s.csrf, a.username FROM admin_sessions s JOIN admins a ON a.id = s.admin_id WHERE s.token_hash = ? AND s.expires_at > ? AND s.created_at > ?",
     )
     .bind(&th)
     .bind(now())
+    .bind(now() - session_max_secs(app))
     .fetch_optional(&app.db)
     .await? else {
         return Ok(None);
     };
     let ttl = session_ttl_secs(app);
     let t = now();
-    if let Err(e) = sqlx::query("UPDATE admin_sessions SET last_seen = ?, expires_at = ? WHERE token_hash = ?")
-        .bind(t)
-        .bind(t.saturating_add(ttl))
-        .bind(&th)
-        .execute(&app.db)
-        .await
+    if let Err(e) =
+        sqlx::query("UPDATE admin_sessions SET last_seen = ?, expires_at = ? WHERE token_hash = ?")
+            .bind(t)
+            .bind(t.saturating_add(ttl))
+            .bind(&th)
+            .execute(&app.db)
+            .await
     {
         tracing::warn!("could not extend admin session: {e}");
     }
@@ -162,6 +173,50 @@ fn session_cookie(token: &str, secure: bool, max_age: i64) -> HeaderValue {
 
 fn peer_ip(app: &App, peer: SocketAddr, h: &HeaderMap) -> String {
     crate::eas::client_ip(peer, h, &app.settings()).to_string()
+}
+
+fn peer_net(app: &App, peer: SocketAddr, h: &HeaderMap) -> String {
+    util::net_key(&crate::eas::client_ip(peer, h, &app.settings()))
+}
+
+/// One reserved panel login attempt (parallel guesses count towards the limit).
+struct PanelAttempt {
+    app: Arc<App>,
+    limit: [Limit; 1],
+}
+
+impl PanelAttempt {
+    #[allow(clippy::result_large_err)]
+    fn start(app: &Arc<App>, key: String) -> Result<Self, Response> {
+        let limit = [Limit {
+            key,
+            max: 5,
+            window: 600,
+        }];
+        match app.auth.try_reserve(&limit) {
+            Reserve::Granted => Ok(PanelAttempt {
+                app: app.clone(),
+                limit,
+            }),
+            _ => Err(err(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many failed attempts, try again later",
+            )),
+        }
+    }
+    fn failed(&self, lockout: u64) {
+        let l = &self.limit[0];
+        self.app.auth.fail(&l.key, l.max, l.window, lockout);
+    }
+    fn succeeded(&self) {
+        self.app.auth.success(&self.limit[0].key);
+    }
+}
+
+impl Drop for PanelAttempt {
+    fn drop(&mut self) {
+        self.app.auth.release(&self.limit);
+    }
 }
 
 fn err(status: StatusCode, msg: &str) -> Response {
@@ -235,6 +290,7 @@ async fn require_auth(State(app): State<Arc<App>>, mut req: Request, next: Next)
 // ------------------------------------------------------------------ router
 
 pub fn router(app: Arc<App>) -> Router {
+    let small_body = axum::extract::DefaultBodyLimit::max(8 * 1024);
     let api = Router::new()
         .route("/api/overview", get(overview))
         .route("/api/timeseries", get(timeseries))
@@ -245,6 +301,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/devices/{id}", get(device_detail))
         .route("/api/devices/{id}/{action}", post(device_action))
         .route("/api/users", get(users))
+        .route("/api/users/logout", post(user_logout))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/test/{what}", post(test_backend))
         .route("/api/autodiscover/check", post(autodiscover_check))
@@ -254,6 +311,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/lockouts", get(lockouts))
         .route("/api/lockouts/unlock", post(unlock))
         .route("/api/password", post(change_password))
+        .route("/api/totp/begin", post(totp_begin))
+        .route("/api/totp/enable", post(totp_enable))
+        .route("/api/totp/disable", post(totp_disable))
         .route("/api/logout", post(logout))
         .route("/api/sessions/revoke-others", post(revoke_others))
         .route_layer(middleware::from_fn_with_state(app.clone(), require_auth));
@@ -275,8 +335,8 @@ pub fn router(app: Arc<App>) -> Router {
             get(|| async { asset("image/svg+xml", FAVICON) }),
         )
         .route("/api/session", get(session_info))
-        .route("/api/login", post(login))
-        .route("/api/setup", post(setup))
+        .route("/api/login", post(login).layer(small_body))
+        .route("/api/setup", post(setup).layer(small_body))
         .route("/metrics", get(prometheus))
         .route("/healthz", get(panel_healthz))
         .merge(api)
@@ -316,6 +376,11 @@ async fn session_info(State(app): State<Arc<App>>, headers: HeaderMap) -> Respon
     };
     match load_session(&app, &headers).await {
         Ok(Some(s)) => Json(json!({
+            "totp": sqlx::query_scalar::<_, String>("SELECT totp_secret FROM admins WHERE id = ?")
+                .bind(s.admin_id)
+                .fetch_one(&app.db)
+                .await
+                .is_ok_and(|t| !t.is_empty()),
             "authenticated": true, "username": s.username, "csrf": s.csrf,
             "version": env!("CARGO_PKG_VERSION"), "setup_required": false,
             "server_name": app.settings().general.server_name,
@@ -338,6 +403,9 @@ struct LoginReq {
     password: String,
     #[serde(default)]
     token: String,
+    /// Two-factor code
+    #[serde(default)]
+    code: String,
 }
 
 async fn create_session(
@@ -386,40 +454,70 @@ async fn login(
     Json(req): Json<LoginReq>,
 ) -> Response {
     let ip = peer_ip(&app, peer, &headers);
-    let key = format!("panel:{ip}");
-    if app.auth.locked_until(&key).is_some() {
-        return err(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Too many failed attempts, try again later",
-        );
-    }
-    let row = match sqlx::query("SELECT id, password_hash FROM admins WHERE username = ?")
-        .bind(&req.username)
-        .fetch_optional(&app.db)
-        .await
-    {
-        Ok(row) => row,
-        Err(e) => {
-            tracing::error!("could not read administrator during login: {e}");
-            return err(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
-        }
+    let attempt =
+        match PanelAttempt::start(&app, format!("panel:{}", peer_net(&app, peer, &headers))) {
+            Ok(a) => a,
+            Err(r) => return r,
+        };
+    // never store or log what an unknown client sent as a name
+    let name = if valid_admin_name(&req.username) {
+        req.username.as_str()
+    } else {
+        "(invalid)"
     };
+    let row =
+        match sqlx::query("SELECT id, password_hash, totp_secret FROM admins WHERE username = ?")
+            .bind(name)
+            .fetch_optional(&app.db)
+            .await
+        {
+            Ok(row) => row,
+            Err(e) => {
+                tracing::error!("could not read administrator during login: {e}");
+                return err(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
+            }
+        };
     // constant work even for unknown users
     static DUMMY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let dummy =
         DUMMY.get_or_init(|| hash_password("dummy-password-for-timing").unwrap_or_default());
-    let (id, hash) = row
-        .map(|r| (r.get::<i64, _>(0), r.get::<String, _>(1)))
-        .unwrap_or((0, dummy.clone()));
-    let ok = verify_password(&req.password, &hash) && id > 0;
-    if !ok {
-        app.auth.fail(&key, 5, 600, 900);
-        tracing::warn!(target: "active_push::auth", "panel login failed user={} ip={ip}", req.username);
-        db::audit(&app.db, &req.username, "panel_login_failed", "", &ip, "").await;
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        return err(StatusCode::UNAUTHORIZED, "Invalid username or password");
+    let (id, hash, totp) = row
+        .map(|r| {
+            (
+                r.get::<i64, _>(0),
+                r.get::<String, _>(1),
+                r.get::<String, _>(2),
+            )
+        })
+        .unwrap_or((0, dummy.clone(), String::new()));
+    let mut ok = verify_password_async(&req.password, &hash).await && id > 0;
+    if ok && !totp.is_empty() {
+        if req.code.trim().is_empty() {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "Two-factor code required", "totp_required": true })),
+            )
+                .into_response();
+        }
+        ok = match consume_totp(&app, id, &totp, &req.code).await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::error!("could not verify two-factor code: {e}");
+                return err(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
+            }
+        };
     }
-    app.auth.success(&key);
+    if !ok {
+        attempt.failed(900);
+        tracing::warn!(target: "active_push::auth", "panel login failed user={name} ip={ip}");
+        db::audit(&app.db, name, "panel_login_failed", "", &ip, "").await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        return err(
+            StatusCode::UNAUTHORIZED,
+            "Invalid username, password or code",
+        );
+    }
+    attempt.succeeded();
     db::audit(&app.db, &req.username, "panel_login", "", &ip, "").await;
     let ua = headers
         .get(header::USER_AGENT)
@@ -437,10 +535,11 @@ async fn setup(
     Json(req): Json<LoginReq>,
 ) -> Response {
     let ip = peer_ip(&app, peer, &headers);
-    let key = format!("setup:{ip}");
-    if app.auth.locked_until(&key).is_some() {
-        return err(StatusCode::TOO_MANY_REQUESTS, "Too many attempts");
-    }
+    let attempt =
+        match PanelAttempt::start(&app, format!("setup:{}", peer_net(&app, peer, &headers))) {
+            Ok(a) => a,
+            Err(r) => return r,
+        };
     if !valid_admin_name(&req.username) {
         return err(
             StatusCode::BAD_REQUEST,
@@ -474,18 +573,17 @@ async fn setup(
     if count > 0 {
         return err(StatusCode::CONFLICT, "Administrator already exists");
     }
-    let stored: Option<(String, i64)> = match sqlx::query(
-        "SELECT token_hash, expires_at FROM setup_token WHERE id = 1",
-    )
-    .fetch_optional(&mut *tx)
-    .await
-    {
-        Ok(row) => row.map(|r| (r.get(0), r.get(1))),
-        Err(e) => {
-            tracing::error!("could not read setup token: {e}");
-            return err(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
-        }
-    };
+    let stored: Option<(String, i64)> =
+        match sqlx::query("SELECT token_hash, expires_at FROM setup_token WHERE id = 1")
+            .fetch_optional(&mut *tx)
+            .await
+        {
+            Ok(row) => row.map(|r| (r.get(0), r.get(1))),
+            Err(e) => {
+                tracing::error!("could not read setup token: {e}");
+                return err(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
+            }
+        };
     let valid = stored
         .map(|(h, exp)| {
             exp > now()
@@ -496,7 +594,7 @@ async fn setup(
         })
         .unwrap_or(false);
     if !valid {
-        app.auth.fail(&key, 5, 600, 1800);
+        attempt.failed(1800);
         return err(
             StatusCode::FORBIDDEN,
             "Invalid or expired setup token (run: active-push admin setup-token)",
@@ -534,7 +632,7 @@ async fn setup(
         tracing::error!("could not commit administrator setup: {e}");
         return err(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
     }
-    app.auth.success(&key);
+    attempt.succeeded();
     db::audit(
         &app.db,
         &req.username,
@@ -551,6 +649,171 @@ async fn setup(
     create_session(&app, row.get(0), &ip, ua, is_https(&app, peer, &headers))
         .await
         .unwrap_or_else(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
+}
+
+/// Accept a code once: its time step must be newer than the last accepted one.
+async fn consume_totp(app: &App, id: i64, secret: &str, code: &str) -> anyhow::Result<bool> {
+    let Some(step) = crate::totp::verify(secret, code, now()) else {
+        return Ok(false);
+    };
+    let r = sqlx::query("UPDATE admins SET totp_last = ? WHERE id = ? AND totp_last < ?")
+        .bind(step)
+        .bind(id)
+        .bind(step)
+        .execute(&app.db)
+        .await?;
+    Ok(r.rows_affected() == 1)
+}
+
+#[derive(Deserialize)]
+struct TotpReq {
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    code: String,
+}
+
+/// Re-check the password before the second factor is changed (stolen session).
+async fn own_password_ok(app: &App, s: &AdminSession, pw: &str) -> anyhow::Result<bool> {
+    let h: String = sqlx::query_scalar("SELECT password_hash FROM admins WHERE id = ?")
+        .bind(s.admin_id)
+        .fetch_one(&app.db)
+        .await?;
+    Ok(verify_password_async(pw, &h).await)
+}
+
+fn db_err(e: anyhow::Error) -> Response {
+    tracing::error!("two-factor settings: {e:#}");
+    err(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
+}
+
+async fn totp_begin(
+    State(app): State<Arc<App>>,
+    axum::Extension(s): axum::Extension<AdminSession>,
+    Json(req): Json<TotpReq>,
+) -> Response {
+    let attempt = match PanelAttempt::start(&app, format!("panel-confirm:{}", s.admin_id)) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match own_password_ok(&app, &s, &req.password).await {
+        Ok(true) => attempt.succeeded(),
+        Ok(false) => {
+            attempt.failed(900);
+            return err(StatusCode::FORBIDDEN, "Current password is wrong");
+        }
+        Err(e) => return db_err(e),
+    }
+    let secret = crate::totp::new_secret();
+    if let Err(e) = sqlx::query("UPDATE admins SET totp_pending = ? WHERE id = ?")
+        .bind(&secret)
+        .bind(s.admin_id)
+        .execute(&app.db)
+        .await
+    {
+        return db_err(e.into());
+    }
+    let uri = crate::totp::uri(&secret, &s.username, "ActivePush");
+    Json(json!({ "secret": secret, "uri": uri })).into_response()
+}
+
+async fn totp_enable(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    axum::Extension(s): axum::Extension<AdminSession>,
+    Json(req): Json<TotpReq>,
+) -> Response {
+    let pending: String = match sqlx::query_scalar("SELECT totp_pending FROM admins WHERE id = ?")
+        .bind(s.admin_id)
+        .fetch_one(&app.db)
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => return db_err(e.into()),
+    };
+    let Some(step) = crate::totp::verify(&pending, &req.code, now()) else {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "The code does not match - check the time of the phone",
+        );
+    };
+    if let Err(e) = sqlx::query(
+        "UPDATE admins SET totp_secret = totp_pending, totp_pending = '', totp_last = ? WHERE id = ? AND totp_pending = ?",
+    )
+    .bind(step)
+    .bind(s.admin_id)
+    .bind(&pending)
+    .execute(&app.db)
+    .await
+    {
+        return db_err(e.into());
+    }
+    let ip = peer_ip(&app, peer, &headers);
+    db::audit(&app.db, &s.username, "totp_enabled", "", &ip, "").await;
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn totp_disable(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    axum::Extension(s): axum::Extension<AdminSession>,
+    Json(req): Json<TotpReq>,
+) -> Response {
+    let attempt = match PanelAttempt::start(&app, format!("panel-confirm:{}", s.admin_id)) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let res = async {
+        let secret: String = sqlx::query_scalar("SELECT totp_secret FROM admins WHERE id = ?")
+            .bind(s.admin_id)
+            .fetch_one(&app.db)
+            .await?;
+        if !own_password_ok(&app, &s, &req.password).await?
+            || !consume_totp(&app, s.admin_id, &secret, &req.code).await?
+        {
+            return Ok(false);
+        }
+        sqlx::query("UPDATE admins SET totp_secret = '', totp_pending = '' WHERE id = ?")
+            .bind(s.admin_id)
+            .execute(&app.db)
+            .await?;
+        Ok::<_, anyhow::Error>(true)
+    }
+    .await;
+    match res {
+        Ok(true) => {
+            attempt.succeeded();
+            let ip = peer_ip(&app, peer, &headers);
+            db::audit(&app.db, &s.username, "totp_disabled", "", &ip, "").await;
+            Json(json!({ "ok": true })).into_response()
+        }
+        Ok(false) => {
+            attempt.failed(900);
+            err(StatusCode::FORBIDDEN, "Password or code is wrong")
+        }
+        Err(e) => db_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct UserReq {
+    username: String,
+}
+
+/// Make all devices of a mailbox prove their password again (after a password change).
+async fn user_logout(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    axum::Extension(s): axum::Extension<AdminSession>,
+    Json(req): Json<UserReq>,
+) -> Response {
+    let n = app.logout_user(&req.username);
+    let ip = peer_ip(&app, peer, &headers);
+    db::audit(&app.db, &s.username, "user_logout", &req.username, &ip, "").await;
+    Json(json!({ "ok": true, "credentials": n })).into_response()
 }
 
 async fn logout(
@@ -571,7 +834,10 @@ async fn logout(
         Ok(()) => Json(json!({"ok": true})).into_response(),
         Err(e) => {
             tracing::error!("could not revoke admin session during logout: {e}");
-            err(StatusCode::INTERNAL_SERVER_ERROR, "Could not revoke session")
+            err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not revoke session",
+            )
         }
     };
     r.headers_mut().insert(
@@ -594,23 +860,27 @@ async fn change_password(
     axum::Extension(s): axum::Extension<AdminSession>,
     Json(req): Json<PwChange>,
 ) -> Response {
-    let hash: Option<String> = match sqlx::query_scalar("SELECT password_hash FROM admins WHERE id = ?")
-        .bind(s.admin_id)
-        .fetch_optional(&app.db)
-        .await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::error!("could not read administrator password hash: {e}");
-            return err(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
-        }
+    let hash: Option<String> =
+        match sqlx::query_scalar("SELECT password_hash FROM admins WHERE id = ?")
+            .bind(s.admin_id)
+            .fetch_optional(&app.db)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::error!("could not read administrator password hash: {e}");
+                return err(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
+            }
+        };
+    let attempt = match PanelAttempt::start(&app, format!("panel-confirm:{}", s.admin_id)) {
+        Ok(a) => a,
+        Err(r) => return r,
     };
-    if !hash
-        .map(|h| verify_password(&req.current, &h))
-        .unwrap_or(false)
-    {
+    if !verify_password_async(&req.current, &hash.unwrap_or_default()).await {
+        attempt.failed(900);
         return err(StatusCode::FORBIDDEN, "Current password is wrong");
     }
+    attempt.succeeded();
     if let Err(e) = password_ok(&req.new) {
         return err(StatusCode::BAD_REQUEST, e);
     }
@@ -627,12 +897,13 @@ async fn change_password(
             return err(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
         }
     };
-    let updated = sqlx::query("UPDATE admins SET password_hash = ?, password_changed_at = ? WHERE id = ?")
-        .bind(h)
-        .bind(now())
-        .bind(s.admin_id)
-        .execute(&mut *tx)
-        .await;
+    let updated =
+        sqlx::query("UPDATE admins SET password_hash = ?, password_changed_at = ? WHERE id = ?")
+            .bind(h)
+            .bind(now())
+            .bind(s.admin_id)
+            .execute(&mut *tx)
+            .await;
     match updated {
         Ok(r) if r.rows_affected() == 1 => {}
         Ok(_) => return err(StatusCode::NOT_FOUND, "Administrator not found"),
@@ -741,10 +1012,7 @@ async fn overview(State(app): State<Arc<App>>) -> Response {
             return err(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
         }
     };
-    let mut types: Vec<(String, i64)> = rows
-        .into_iter()
-        .map(|r| (r.get(0), r.get(1)))
-        .collect();
+    let mut types: Vec<(String, i64)> = rows.into_iter().map(|r| (r.get(0), r.get(1))).collect();
     types.retain(|(t, _)| !t.is_empty());
     let mut cmds: Vec<(String, crate::metrics::CmdStat)> =
         app.metrics.commands().into_iter().collect();
@@ -1076,6 +1344,10 @@ async fn get_settings(State(app): State<Arc<App>>) -> Response {
     .into_response()
 }
 
+/// The path names a program to run, which would turn panel access into code execution.
+const SENDMAIL_PATH_ERROR: &str =
+    "smtp.sendmail_path can only be changed on the server (active-push config apply)";
+
 async fn put_settings(
     State(app): State<Arc<App>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -1086,7 +1358,12 @@ async fn put_settings(
     let expected_revision = match v.as_object_mut().and_then(|o| o.remove("_revision")) {
         Some(r) => match r.as_i64() {
             Some(rev) if rev >= 0 => Some(rev),
-            _ => return err(StatusCode::BAD_REQUEST, "_revision must be a non-negative integer"),
+            _ => {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    "_revision must be a non-negative integer",
+                )
+            }
         },
         None => None,
     };
@@ -1095,6 +1372,9 @@ async fn put_settings(
         Ok(n) => n,
         Err(e) => return err(StatusCode::BAD_REQUEST, &e),
     };
+    if new.smtp.sendmail_path != cur.smtp.sendmail_path {
+        return err(StatusCode::BAD_REQUEST, SENDMAIL_PATH_ERROR);
+    }
     // diff summary for the audit log
     let old_v = cur.redacted();
     let new_v = new.redacted();
@@ -1150,6 +1430,9 @@ async fn test_backend(
     let cur = app.settings();
     let s = match req.settings {
         Some(v) => match cur.merge_update(v) {
+            Ok(s) if s.smtp.sendmail_path != cur.smtp.sendmail_path => {
+                return err(StatusCode::BAD_REQUEST, SENDMAIL_PATH_ERROR)
+            }
             Ok(s) => Arc::new(s),
             Err(e) => return err(StatusCode::BAD_REQUEST, &e),
         },
@@ -1426,6 +1709,19 @@ pub async fn cli_reset_password(
     )
     .await;
     Ok(user)
+}
+
+pub async fn cli_disable_totp(app: &App, username: &str) -> anyhow::Result<()> {
+    let r = sqlx::query("UPDATE admins SET totp_secret = '', totp_pending = '' WHERE username = ?")
+        .bind(username)
+        .execute(&app.db)
+        .await?;
+    if r.rows_affected() == 0 {
+        anyhow::bail!("administrator {username} not found");
+    }
+    cli_logout_all(app).await?;
+    db::audit(&app.db, username, "totp_disabled", "", "cli", "").await;
+    Ok(())
 }
 
 pub async fn cli_logout_all(app: &App) -> anyhow::Result<u64> {

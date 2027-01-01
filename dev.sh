@@ -34,7 +34,7 @@ ActivePush ${VERSION} - development helper
   ./dev.sh admin logout-all | status
   ./dev.sh config get|apply FILE|validate FILE
   ./dev.sh device list|wipe ID|resync ID|remove ID|block ID|unblock ID
-  ./dev.sh test                Unit tests (cargo test)
+  ./dev.sh test                Unit and security regression tests
   ./dev.sh check               cargo check for all targets
   ./dev.sh lint                rustfmt --check + clippy -D warnings + JS syntax check
   ./dev.sh fmt                 Format Rust sources
@@ -83,7 +83,7 @@ mkdir -p "$ACTIVE_PUSH_DATA_DIR"
 case "$mode" in
     fmt) exec cargo fmt --all "$@" ;;
     check) exec cargo check --all-targets "$@" ;;
-    test) exec cargo test --lib --bins "$@" ;;
+    test) exec cargo test --lib --bins --test security "$@" ;;
     lint)
         cargo fmt --all -- --check
         cargo clippy --all-targets -- -D warnings

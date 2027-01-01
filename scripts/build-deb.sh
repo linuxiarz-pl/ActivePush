@@ -163,6 +163,6 @@ chmod 0755 "$D/DEBIAN/postinst" "$D/DEBIAN/prerm" "$D/DEBIAN/postrm"
 
 mkdir -p dist
 dpkg-deb --root-owner-group -Zxz --build "$D" "dist/$PKG.deb" >/dev/null
-sha256sum "dist/$PKG.deb" > "dist/$PKG.deb.sha256"
+(cd dist && sha256sum "$PKG.deb" > "$PKG.deb.sha256")
 printf 'Package: dist/%s.deb\n' "$PKG"
 dpkg-deb --info "dist/$PKG.deb" | sed -n '1,12p'

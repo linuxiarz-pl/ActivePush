@@ -275,6 +275,9 @@ pub fn parse_eas_date(s: &str) -> Option<DateTime<Utc>> {
 /// Resolve a TZID parameter to an IANA zone.
 pub fn resolve_tzid(tzid: &str, default: Tz) -> Tz {
     let t = tzid.trim().trim_matches('"');
+    if t.len() > 200 {
+        return default;
+    }
     if let Ok(z) = t.parse::<Tz>() {
         return z;
     }

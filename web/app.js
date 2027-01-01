@@ -72,7 +72,7 @@
     }
     const ct = r.headers.get('content-type') || '';
     const data = ct.includes('json') ? await r.json() : await r.text();
-    if (!r.ok) throw new Error((data && data.error) || `HTTP ${r.status}`);
+    if (!r.ok) throw Object.assign(new Error((data && data.error) || `HTTP ${r.status}`), { data });
     return data;
   }
 
@@ -515,7 +515,7 @@
       <h3>${T('Foldery', 'Folders')}</h3><div class="table-scroll">${folders}</div>`);
     $$('[data-act]', dlg).forEach((b) => b.addEventListener('click', async () => {
       const act = b.dataset.act;
-      if (act === 'wipe' && !(await confirmBox(T('Zdalne wymazanie', 'Remote wipe'), T('Urządzenie przy następnym połączeniu wykona reset do ustawień fabrycznych i usunie WSZYSTKIE dane. Tej operacji nie można cofnąć po jej wykonaniu przez urządzenie.', 'On its next connection the device performs a factory reset and erases ALL data. This cannot be undone once the device executes it.'), true, d.device_id))) return;
+      if (act === 'wipe' && !(await confirmBox(T('Zdalne wymazanie', 'Remote wipe'), T('Urządzenie przy następnym połączeniu wykona reset do ustawień fabrycznych i usunie WSZYSTKIE dane. Tej operacji nie można cofnąć po jej wykonaniu przez urządzenie. Potem urządzenie pozostaje zablokowane. Jeśli telefon skradziono, zmień też hasło skrzynki.', 'On its next connection the device performs a factory reset and erases ALL data. This cannot be undone once the device executes it. The device stays blocked afterwards. If the phone was stolen, change the mailbox password as well.'), true, d.device_id))) return;
       if (act === 'remove' && !(await confirmBox(T('Usunąć partnerstwo?', 'Remove partnership?'), T('Stany synchronizacji zostaną usunięte; urządzenie zsynchronizuje się od nowa przy następnym połączeniu.', 'Sync states are removed; the device will resync from scratch on its next connection.'), true))) return;
       if (act === 'block' && !(await confirmBox(T('Zablokować urządzenie?', 'Block device?'), T('Urządzenie otrzyma HTTP 403 przy każdej próbie synchronizacji.', 'The device receives HTTP 403 on every sync attempt.'), true))) return;
       try {
@@ -545,7 +545,7 @@
         <td class="wrap">${esc((u.device_names || '-').split(',').join(', '))}<span class="sub">${u.devices} ${T('partnerstw', 'partnership(s)')}</span></td>
         <td class="wrap">${u.same_device ? u.same_device.split(',').map((x) => `<span class="chip">${esc(x)}</span>`).join('') : '<span class="fine">-</span>'}</td>
         <td class="num">${u.pings}</td><td class="num">${fmtNum(u.requests)}</td><td>${esc(ago(u.last_seen))}</td><td>${esc(u.policy)}</td><td>${u.blocked ? `<span class="pill bad">${T('ZABLOKOWANA', 'BLOCKED')}</span>` : '<span class="pill ok">OK</span>'}</td>
-        <td><button class="${u.blocked ? 'outline' : 'danger'}" data-u="${esc(u.username)}" data-b="${u.blocked ? 0 : 1}">${u.blocked ? T('Odblokuj', 'Unblock') : T('Zablokuj', 'Block')}</button> <button class="quiet" data-dev="${esc(u.username)}">${T('Urządzenia', 'Devices')}</button></td></tr>`).join('')}</tbody></table>` : `<div class="empty">${T('Brak skrzynek', 'No mailboxes')}</div>`;
+        <td><button class="${u.blocked ? 'outline' : 'danger'}" data-u="${esc(u.username)}" data-b="${u.blocked ? 0 : 1}">${u.blocked ? T('Odblokuj', 'Unblock') : T('Zablokuj', 'Block')}</button> <button class="quiet" data-dev="${esc(u.username)}">${T('Urządzenia', 'Devices')}</button> <button class="quiet" data-out="${esc(u.username)}" title="${T('Po zmianie hasła: wszystkie urządzenia muszą zalogować się ponownie', 'After a password change: all devices must log in again')}">${T('Wyloguj', 'Log out')}</button></td></tr>`).join('')}</tbody></table>` : `<div class="empty">${T('Brak skrzynek', 'No mailboxes')}</div>`;
       if (stableHtml($('#u-table'), usersHtml)) {
         $$('[data-u]', v).forEach((b) => b.addEventListener('click', async () => {
           const name = b.dataset.u, block = b.dataset.b === '1';
@@ -556,6 +556,9 @@
           s2.security.blocked_users = Array.from(set);
           await saveSettings(s2);
           load();
+        }));
+        $$('[data-out]', v).forEach((b) => b.addEventListener('click', async () => {
+          try { await api('POST', '/api/users/logout', { username: b.dataset.out }); toast(T('Urządzenia muszą zalogować się ponownie', 'Devices have to log in again')); } catch (e) { toast(e.message, true); }
         }));
         $$('[data-dev]', v).forEach((b) => b.addEventListener('click', () => { store.set('ap.devq', b.dataset.dev); location.hash = 'devices'; }));
       }
@@ -693,7 +696,7 @@
       ['smtp.verify_tls', T('Weryfikuj certyfikat', 'Verify certificate'), 'bool'],
       ['smtp.auth', T('Uwierzytelnianie', 'Authentication'), 'select', { options: [['user_credentials', T('dane użytkownika urządzenia', 'device user credentials')], ['static', T('stałe konto relay', 'static relay account')], ['none', T('brak', 'none')]] }],
       ['smtp.username', T('Login relay', 'Relay username'), 'text'], ['smtp.password', T('Hasło relay', 'Relay password'), 'secret'],
-      ['smtp.sendmail_path', T('Ścieżka sendmail', 'sendmail path'), 'text'], ['smtp.timeout_secs', 'Timeout (s)', 'number'],
+      ['smtp.timeout_secs', 'Timeout (s)', 'number'],
       ['smtp.max_message_mb', T('Maks. rozmiar wiadomości (MB)', 'Max message size (MB)'), 'number'],
       ['smtp.save_in_sent', T('Zapisuj kopię w Wysłanych', 'Save copy to Sent'), 'bool'],
       ['smtp.enforce_from', T('Wymuszaj adres nadawcy = adres konta', 'Force sender = account address'), 'bool', { help: T('Zapobiega podszywaniu się pod inne adresy.', 'Prevents sender spoofing.') }],
@@ -725,7 +728,7 @@
       ['sync.max_items', T('Maks. elementów w paczce (SYNC_MAX_ITEMS)', 'Max items per batch'), 'number', { min: 1, max: 2000 }],
       ['sync.filter_time_max', T('Maks. zakres czasu', 'Max time window'), 'select', { num: true, options: [[0, T('bez limitu', 'unlimited')], [1, T('1 dzień', '1 day')], [2, T('3 dni', '3 days')], [3, T('1 tydzień', '1 week')], [4, T('2 tygodnie', '2 weeks')], [5, T('1 miesiąc', '1 month')], [6, T('3 miesiące', '3 months')], [7, T('6 miesięcy', '6 months')]] }],
       ['sync.server_wins', T('Konflikty: wygrywa serwer', 'Conflicts: server wins'), 'bool'], ['sync.loop_detection', T('Wykrywanie pętli synchronizacji', 'Sync loop detection'), 'bool'],
-      ['sync.max_attachment_mb', T('Maks. załącznik (MB)', 'Max attachment (MB)'), 'number'], ['sync.max_request_mb', T('Maks. żądanie (MB)', 'Max request (MB)'), 'number'],
+      ['sync.max_attachment_mb', T('Maks. załącznik (MB)', 'Max attachment (MB)'), 'number'], ['sync.max_mail_mb', T('Maks. wiadomość (MB)', 'Max message (MB)'), 'number', { min: 1, max: 200, help: T('Większe wiadomości trafiają na telefon tylko jako nagłówki z informacją.', 'Larger messages reach the phone as headers with a notice only.') }], ['sync.max_request_mb', T('Maks. żądanie (MB)', 'Max request (MB)'), 'number'],
       ['sync.heartbeat_min', T('Hanging Sync min (s)', 'Hanging Sync min (s)'), 'number'], ['sync.heartbeat_max', T('Hanging Sync max (s)', 'Hanging Sync max (s)'), 'number'],
       ['sync.search_wait_secs', T('Limit czasu wyszukiwania (s)', 'Search time limit (s)'), 'number'], ['sync.search_max_results', T('Maks. wyników wyszukiwania', 'Max search results'), 'number'],
       ['sync.retry_after_secs', 'Retry-After (s)', 'number'],
@@ -904,7 +907,7 @@
 
   PAGES.security = async (v) => {
     await settingsPage(v, 'HARDENING', T('Bezpieczeństwo', 'Security'), T('Ochrona przed zgadywaniem haseł, kontrola dostępu sieciowego, urządzeń i panelu.', 'Brute-force protection, network/device access control and panel security.'), (s) =>
-      section(s, T('Ochrona logowania', 'Login protection'), T('Po przekroczeniu limitu konto (i IP przy 3× limicie) jest blokowane. Linia logu jest zgodna z fail2ban.', 'Exceeding the limit locks the account (and the IP at 3× the limit). The log line is fail2ban friendly.'), [
+      section(s, T('Ochrona logowania', 'Login protection'), T('Po przekroczeniu limitu logowanie na konto jest blokowane z danej sieci, a cała sieć (IPv4 lub IPv6 /64) przy 3× limicie. Linia logu jest zgodna z fail2ban.', 'Exceeding the limit locks the account for that network, and the whole network (IPv4 address or IPv6 /64) at 3× the limit. The log line is fail2ban friendly.'), [
         ['security.auth_fail_max', T('Maks. błędnych logowań', 'Max failed logins'), 'number'], ['security.auth_fail_window_secs', T('Okno (s)', 'Window (s)'), 'number'],
         ['security.lockout_secs', T('Czas blokady (s)', 'Lockout (s)'), 'number'], ['security.auth_cache_secs', T('Cache poprawnego logowania (s)', 'Successful login cache (s)'), 'number', { help: T('Przechowywany jest tylko HMAC, nigdy hasło.', 'Only an HMAC is kept, never the password.') }],
         ['security.log_auth_failures', T('Loguj nieudane logowania', 'Log failed logins'), 'bool'],
@@ -912,6 +915,7 @@
       section(s, T('Sieć', 'Network'), '', [
         ['security.trusted_proxies', T('Zaufane proxy (CIDR)', 'Trusted proxies (CIDR)'), 'list', { help: T('Tylko od nich akceptowany jest nagłówek z prawdziwym IP klienta.', 'Only these may set the real client IP header.') }],
         ['security.real_ip_header', T('Nagłówek z IP klienta', 'Client IP header'), 'text'],
+        ['security.allow_insecure_backends', T('Zezwól na backendy bez TLS lub bez weryfikacji certyfikatu', 'Allow backends without TLS or certificate verification'), 'bool', { help: T('Hasła użytkowników będą widoczne w sieci między serwerami. Nie dotyczy localhost.', 'User passwords become readable on the network between the servers. Not needed for localhost.') }],
         ['security.eas_allowed_networks', T('Sieci z dostępem do ActiveSync (puste = wszystkie)', 'Networks allowed to use ActiveSync (empty = all)'), 'list'],
         ['panel.allowed_networks', T('Sieci z dostępem do panelu (puste = wszystkie)', 'Networks allowed to use the panel (empty = all)'), 'list'],
       ]) +
@@ -922,14 +926,19 @@
         ['security.blocked_device_types', T('Zablokowane typy urządzeń / User-Agent', 'Blocked device types / User-Agent'), 'list', { ph: 'WindowsMail\nOutlook' }],
       ]) +
       section(s, T('Panel', 'Panel'), '', [
-        ['panel.session_ttl_minutes', T('Wygasanie sesji (min)', 'Session lifetime (min)'), 'number'],
+        ['panel.session_ttl_minutes', T('Wygasanie bezczynnej sesji (min)', 'Idle session timeout (min)'), 'number'], ['panel.session_max_hours', T('Maks. czas sesji (h)', 'Max session length (h)'), 'number', { min: 1, max: 720 }],
         ['panel.prometheus_token', T('Token Prometheus (/metrics)', 'Prometheus token (/metrics)'), 'secret', { help: T('Puste = endpoint wyłączony. Użycie: Authorization: Bearer <token>', 'Empty = endpoint disabled. Use: Authorization: Bearer <token>') }],
       ]) +
       `<div class="card"><div class="section-title"><h2>${T('Konto administratora', 'Administrator account')}</h2></div>
         <div class="form-grid"><div class="field"><label>${T('Obecne hasło', 'Current password')}</label><input type="password" id="pw-cur" autocomplete="current-password"></div>
         <div class="field"><label>${T('Nowe hasło (min. 12 znaków)', 'New password (min. 12 chars)')}</label><input type="password" id="pw-new" autocomplete="new-password"></div>
         <div class="field"><label>${T('Powtórz', 'Repeat')}</label><input type="password" id="pw-new2" autocomplete="new-password"></div></div>
-        <div class="form-actions"><button class="quiet" id="revoke">${T('Wyloguj inne sesje', 'Sign out other sessions')}</button><button class="outline" id="pw-save">${T('Zmień hasło', 'Change password')}</button></div></div>`,
+        <div class="form-actions"><button class="quiet" id="revoke">${T('Wyloguj inne sesje', 'Sign out other sessions')}</button><button class="outline" id="pw-save">${T('Zmień hasło', 'Change password')}</button></div></div>
+      <div class="card"><div class="section-title"><div><h2>${T('Logowanie dwuskładnikowe', 'Two-factor login')} <span class="pill ${S.session.totp ? 'ok' : ''}">${S.session.totp ? T('WŁĄCZONE', 'ON') : T('WYŁĄCZONE', 'OFF')}</span></h2><p class="fine">${T('Kod z aplikacji uwierzytelniającej (TOTP) wymagany oprócz hasła do panelu. Zgubiony telefon: active-push admin disable-totp --username NAZWA', 'A code from an authenticator app (TOTP) in addition to the panel password. Lost phone: active-push admin disable-totp --username NAME')}</p></div></div>
+        <div class="form-grid"><div class="field"><label>${T('Obecne hasło', 'Current password')}</label><input type="password" id="totp-pw" autocomplete="current-password"></div>
+        <div class="field"><label>${T('Kod z aplikacji', 'Code from the app')}</label><input id="totp-code" inputmode="numeric" autocomplete="one-time-code" maxlength="8"></div></div>
+        <div id="totp-secret"></div>
+        <div class="form-actions">${S.session.totp ? `<button class="danger" id="totp-off">${T('Wyłącz', 'Switch off')}</button>` : `<button class="outline" id="totp-begin">${T('1. Pokaż klucz', '1. Show key')}</button><button class="primary" id="totp-on">${T('2. Potwierdź kodem', '2. Confirm with code')}</button>`}</div></div>`,
     {
       bind(form) {
         $('#pw-save', form).addEventListener('click', async () => {
@@ -938,8 +947,23 @@
           try { await api('POST', '/api/password', { current: $('#pw-cur', form).value, new: n }); toast(T('Hasło zmienione', 'Password changed')); $$('#pw-cur,#pw-new,#pw-new2', form).forEach((i) => { i.value = ''; }); } catch (e) { toast(e.message, true); }
         });
         $('#revoke', form).addEventListener('click', async () => { await api('POST', '/api/sessions/revoke-others'); toast(T('Inne sesje wylogowane', 'Other sessions revoked')); });
+        const totp = async (path) => {
+          try {
+            const out = await api('POST', path, { password: $('#totp-pw', form).value, code: $('#totp-code', form).value });
+            if (out.secret) {
+              $('#totp-secret', form).innerHTML = `<p class="fine">${T('Dodaj ten klucz w aplikacji, a potem wpisz kod i potwierdź.', 'Add this key to the app, then enter the code and confirm.')}</p><pre class="code">${esc(out.secret.replace(/(.{4})/g, '$1 ').trim())}\n${esc(out.uri)}</pre>`;
+              return;
+            }
+            S.session = await api('GET', '/api/session');
+            toast(T('Zapisano', 'Done'));
+            go();
+          } catch (e) { toast(e.message, true); }
+        };
+        $('#totp-begin', form)?.addEventListener('click', () => totp('/api/totp/begin'));
+        $('#totp-on', form)?.addEventListener('click', () => totp('/api/totp/enable'));
+        $('#totp-off', form)?.addEventListener('click', () => totp('/api/totp/disable'));
         // password fields are not settings
-        $$('#pw-cur,#pw-new,#pw-new2', form).forEach((i) => i.addEventListener('input', (e) => e.stopPropagation()));
+        $$('#pw-cur,#pw-new,#pw-new2,#totp-pw,#totp-code', form).forEach((i) => i.addEventListener('input', (e) => e.stopPropagation()));
       },
     });
   };
@@ -1028,6 +1052,7 @@ location ~* ^/autodiscover/autodiscover\\.xml$ {
     $('#lbl-user').textContent = T('Login', 'Username');
     $('#lbl-pass').textContent = setup ? T('Hasło (min. 12 znaków)', 'Password (min. 12 characters)') : T('Hasło', 'Password');
     $('#lbl-pass2').textContent = T('Powtórz hasło', 'Repeat password');
+    $('#lbl-totp').textContent = T('Kod dwuskładnikowy', 'Two-factor code');
     $('#auth-submit').textContent = setup ? T('Utwórz i zaloguj', 'Create & sign in') : T('Zaloguj', 'Sign in');
     $('#setup-fields').hidden = !setup;
     $('#confirm-wrap').hidden = !setup;
@@ -1064,15 +1089,24 @@ location ~* ^/autodiscover/autodiscover\\.xml$ {
     e.preventDefault();
     const msg = $('#auth-msg');
     msg.textContent = '';
-    const body = { username: $('#username').value.trim(), password: $('#password').value, token: $('#setup-token').value.trim() };
+    const body = { username: $('#username').value.trim(), password: $('#password').value, token: $('#setup-token').value.trim(), code: $('#totp').value.trim() };
     if (S.setup && body.password !== $('#password2').value) { msg.textContent = T('Hasła się różnią', 'Passwords differ'); return; }
     $('#auth-submit').disabled = true;
     try {
       await api('POST', S.setup ? '/api/setup' : '/api/login', body);
       $('#password').value = '';
       $('#password2').value = '';
+      $('#totp').value = '';
+      $('#totp-wrap').hidden = true;
       await boot();
-    } catch (err) { msg.textContent = err.message; } finally { $('#auth-submit').disabled = false; }
+    } catch (err) {
+      msg.textContent = err.message;
+      if (err.data?.totp_required) {
+        $('#totp-wrap').hidden = false;
+        $('#totp').focus();
+        msg.textContent = T('Podaj kod z aplikacji uwierzytelniającej', 'Enter the code from your authenticator app');
+      }
+    } finally { $('#auth-submit').disabled = false; }
   });
 
   $('#logout').addEventListener('click', async () => { try { await api('POST', '/api/logout'); showAuth(false); } catch (e) { showAuth(false); toast(e.message, true); } });

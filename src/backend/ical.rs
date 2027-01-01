@@ -169,16 +169,20 @@ pub fn parse(input: &str) -> Vec<Component> {
             lines.push(raw.to_string());
         }
     }
-    // vCard 2.1 quoted-printable soft line breaks
+    // vCard 2.1 quoted-printable soft line breaks. Whether a line is quoted-printable is
+    // decided once, when it starts: re-checking the growing line for every continuation
+    // makes the cost quadratic, and this parser sees invitations from unknown senders.
     let mut merged: Vec<String> = Vec::new();
+    let mut last_is_qp = false;
     for l in lines {
-        if let Some(last) = merged.last_mut() {
-            if last.to_ascii_uppercase().contains("QUOTED-PRINTABLE") && last.ends_with('=') {
+        if last_is_qp {
+            if let Some(last) = merged.last_mut().filter(|m| m.ends_with('=')) {
                 last.pop();
                 last.push_str(&l);
                 continue;
             }
         }
+        last_is_qp = declares_quoted_printable(&l);
         merged.push(l);
     }
 
@@ -206,6 +210,13 @@ pub fn parse(input: &str) -> Vec<Component> {
         stack.last_mut().unwrap().children.push(c);
     }
     stack.pop().map(|r| r.children).unwrap_or_default()
+}
+
+fn declares_quoted_printable(line: &str) -> bool {
+    const NEEDLE: &[u8] = b"QUOTED-PRINTABLE";
+    let head = line.split(':').next().unwrap_or("").as_bytes();
+    head.windows(NEEDLE.len())
+        .any(|w| w.eq_ignore_ascii_case(NEEDLE))
 }
 
 fn parse_line(line: &str) -> Option<Property> {

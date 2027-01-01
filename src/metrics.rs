@@ -94,11 +94,14 @@ struct PingSlot {
     gen: u64,
 }
 
+/// Totals of one hour and request counts per command.
+type HourAcc = (Bucket, HashMap<String, u64>);
+
 pub struct Metrics {
     pub c: Counters,
     commands: Mutex<HashMap<String, CmdStat>>,
     minutes: Mutex<VecDeque<Bucket>>,
-    hour_acc: Mutex<HashMap<i64, (Bucket, HashMap<String, u64>)>>,
+    hour_acc: Mutex<HashMap<i64, HourAcc>>,
     flush_lock: AsyncMutex<()>,
     active: Mutex<HashMap<u64, ActiveRequest>>,
     next_id: AtomicU64,
@@ -381,6 +384,20 @@ impl Metrics {
         }
     }
 
+    /// End the hanging requests of every user the predicate selects.
+    pub fn ping_interrupt_users(&self, pick: impl Fn(&str) -> bool) -> usize {
+        let mut p = self.pings.lock().unwrap();
+        let before = p.len();
+        p.retain(|_, s| {
+            let hit = pick(&s.info.user);
+            if hit {
+                s.cancel.notify_one();
+            }
+            !hit
+        });
+        before - p.len()
+    }
+
     pub fn pings(&self) -> Vec<PingInfo> {
         self.pings
             .lock()
@@ -469,69 +486,129 @@ impl Metrics {
             }
         }
     }
-
 }
 
-/// Simple sliding-window failure counter + lockout (per IP and per user).
+/// A login failure counter a request is checked against: lockout after `max` failures within
+/// `window` seconds.
+#[derive(Debug, Clone)]
+pub struct Limit {
+    pub key: String,
+    pub max: u32,
+    pub window: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Reserve {
+    Granted,
+    /// Locked until this timestamp.
+    Locked(i64),
+    /// Enough attempts are being verified right now to use up the limit; try again shortly.
+    Busy,
+}
+
+#[derive(Default)]
+struct GuardState {
+    fails: HashMap<String, VecDeque<i64>>,
+    locked: HashMap<String, i64>,
+    /// Attempts whose password is being verified. They count towards the limit, otherwise
+    /// any number of parallel guesses passes before the first failure is recorded.
+    inflight: HashMap<String, u32>,
+}
+
+/// Sliding-window failure counter + lockout, and the cache of verified credentials.
+#[derive(Default)]
 pub struct AuthGuard {
-    fails: Mutex<HashMap<String, VecDeque<i64>>>,
-    locked: Mutex<HashMap<String, i64>>,
-    ok_cache: Mutex<HashMap<[u8; 32], i64>>,
+    state: Mutex<GuardState>,
+    /// credential HMAC -> (valid until, login)
+    ok_cache: Mutex<HashMap<[u8; 32], (i64, String)>>,
+    /// `login|network` pairs that logged in successfully -> last time
+    known: Mutex<HashMap<String, i64>>,
 }
 
-impl Default for AuthGuard {
-    fn default() -> Self {
-        AuthGuard {
-            fails: Mutex::new(HashMap::new()),
-            locked: Mutex::new(HashMap::new()),
-            ok_cache: Mutex::new(HashMap::new()),
-        }
-    }
+fn window_cutoff(t: i64, window: u64) -> i64 {
+    t.saturating_sub(window.min(i64::MAX as u64) as i64)
 }
 
 impl AuthGuard {
     pub fn locked_until(&self, key: &str) -> Option<i64> {
-        let mut l = self.locked.lock().unwrap();
-        match l.get(key) {
-            Some(t) if *t > now() => Some(*t),
-            Some(_) => {
-                l.remove(key);
-                None
+        let g = self.state.lock().unwrap();
+        g.locked.get(key).copied().filter(|t| *t > now())
+    }
+
+    /// Atomically check every limit and reserve one attempt in each. A granted reservation
+    /// must be given back with [`AuthGuard::release`] once the outcome is recorded.
+    pub fn try_reserve(&self, limits: &[Limit]) -> Reserve {
+        let t = now();
+        let mut g = self.state.lock().unwrap();
+        if let Some(until) = limits
+            .iter()
+            .filter_map(|l| g.locked.get(&l.key).copied())
+            .filter(|u| *u > t)
+            .max()
+        {
+            return Reserve::Locked(until);
+        }
+        for l in limits.iter().filter(|l| l.max > 0) {
+            let cutoff = window_cutoff(t, l.window);
+            let failed = g
+                .fails
+                .get(&l.key)
+                .map(|q| q.iter().filter(|x| **x >= cutoff).count())
+                .unwrap_or(0);
+            let running = g.inflight.get(&l.key).copied().unwrap_or(0) as usize;
+            // at least one attempt may always run (the limit may have been lowered)
+            if running > 0 && failed + running >= l.max as usize {
+                return Reserve::Busy;
             }
-            None => None,
+        }
+        for l in limits {
+            *g.inflight.entry(l.key.clone()).or_default() += 1;
+        }
+        Reserve::Granted
+    }
+
+    pub fn release(&self, limits: &[Limit]) {
+        let mut g = self.state.lock().unwrap();
+        for l in limits {
+            if let Some(n) = g.inflight.get_mut(&l.key) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    g.inflight.remove(&l.key);
+                }
+            }
         }
     }
 
     /// Record a failure; returns true if the key just became locked.
     pub fn fail(&self, key: &str, max: u32, window: u64, lockout: u64) -> bool {
         let t = now();
-        let mut f = self.fails.lock().unwrap();
-        let q = f.entry(key.to_string()).or_default();
+        let cutoff = window_cutoff(t, window);
+        let mut g = self.state.lock().unwrap();
+        let q = g.fails.entry(key.to_string()).or_default();
         q.push_back(t);
-        let window = window.min(i64::MAX as u64) as i64;
-        let cutoff = t.saturating_sub(window);
-        while q.front().map(|x| *x < cutoff).unwrap_or(false) {
+        while q.front().is_some_and(|x| *x < cutoff) {
             q.pop_front();
         }
         if max > 0 && q.len() >= max as usize {
             q.clear();
             let lockout = lockout.min(i64::MAX as u64) as i64;
-            self.locked
-                .lock()
-                .unwrap()
-                .insert(key.to_string(), t.saturating_add(lockout));
+            g.locked.insert(key.to_string(), t.saturating_add(lockout));
             return true;
         }
         false
     }
 
     pub fn success(&self, key: &str) {
-        self.fails.lock().unwrap().remove(key);
+        self.state.lock().unwrap().fails.remove(key);
     }
 
-    pub fn cache_ok(&self, k: [u8; 32], ttl: u64) {
+    pub fn cache_ok(&self, k: [u8; 32], login: &str, ttl: u64) {
         if ttl > 0 {
-            self.ok_cache.lock().unwrap().insert(k, now().saturating_add(ttl.min(i64::MAX as u64) as i64));
+            let until = now().saturating_add(ttl.min(i64::MAX as u64) as i64);
+            self.ok_cache
+                .lock()
+                .unwrap()
+                .insert(k, (until, login.to_string()));
         }
     }
 
@@ -540,19 +617,45 @@ impl AuthGuard {
             .lock()
             .unwrap()
             .get(k)
-            .map(|t| *t > now())
+            .map(|(t, _)| *t > now())
             .unwrap_or(false)
+    }
+
+    /// Forget one verified credential (the backend refused it later).
+    pub fn uncache(&self, k: &[u8; 32]) {
+        self.ok_cache.lock().unwrap().remove(k);
+    }
+
+    /// Forget all verified credentials of a login; its devices have to log in to IMAP again.
+    pub fn uncache_login(&self, login: &str) -> usize {
+        let mut c = self.ok_cache.lock().unwrap();
+        let before = c.len();
+        c.retain(|_, (_, l)| !l.eq_ignore_ascii_case(login));
+        before - c.len()
     }
 
     pub fn clear_cache(&self) {
         self.ok_cache.lock().unwrap().clear();
     }
 
-    pub fn lockouts(&self) -> Vec<(String, i64)> {
-        let t = now();
-        self.locked
+    pub fn remember(&self, login: &str, net: &str) {
+        self.known
             .lock()
             .unwrap()
+            .insert(format!("{login}|{net}"), now());
+    }
+
+    pub fn is_known(&self, login: &str, net: &str) -> bool {
+        self.known
+            .lock()
+            .unwrap()
+            .contains_key(&format!("{login}|{net}"))
+    }
+
+    pub fn lockouts(&self) -> Vec<(String, i64)> {
+        let t = now();
+        let g = self.state.lock().unwrap();
+        g.locked
             .iter()
             .filter(|(_, v)| **v > t)
             .map(|(k, v)| (k.clone(), *v))
@@ -560,17 +663,68 @@ impl AuthGuard {
     }
 
     pub fn unlock(&self, key: &str) {
-        self.locked.lock().unwrap().remove(key);
-        self.fails.lock().unwrap().remove(key);
+        let mut g = self.state.lock().unwrap();
+        g.locked.remove(key);
+        g.fails.remove(key);
     }
 
     pub fn housekeeping(&self) {
         let t = now();
-        self.locked.lock().unwrap().retain(|_, v| *v > t);
-        self.ok_cache.lock().unwrap().retain(|_, v| *v > t);
-        self.fails
+        {
+            let mut g = self.state.lock().unwrap();
+            g.locked.retain(|_, v| *v > t);
+            g.fails
+                .retain(|_, q| q.back().map(|x| *x > t - 86400).unwrap_or(false));
+        }
+        self.ok_cache.lock().unwrap().retain(|_, (v, _)| *v > t);
+        self.known
             .lock()
             .unwrap()
-            .retain(|_, q| q.back().map(|x| *x > t - 86400).unwrap_or(false));
+            .retain(|_, v| *v > t - 30 * 86400);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn limit(max: u32) -> Vec<Limit> {
+        vec![Limit {
+            key: "k".into(),
+            max,
+            window: 600,
+        }]
+    }
+
+    #[test]
+    fn parallel_attempts_count_towards_the_limit() {
+        let g = AuthGuard::default();
+        let l = limit(3);
+        for _ in 0..3 {
+            assert_eq!(g.try_reserve(&l), Reserve::Granted);
+        }
+        assert_eq!(g.try_reserve(&l), Reserve::Busy);
+        // a successful attempt makes room, failed ones do not
+        g.release(&l);
+        assert_eq!(g.try_reserve(&l), Reserve::Granted);
+        for _ in 0..2 {
+            assert!(!g.fail("k", 3, 600, 900));
+            g.release(&l);
+        }
+        assert_eq!(g.try_reserve(&l), Reserve::Busy);
+        assert!(g.fail("k", 3, 600, 900));
+        g.release(&l);
+        assert!(matches!(g.try_reserve(&l), Reserve::Locked(_)));
+        g.unlock("k");
+        assert_eq!(g.try_reserve(&l), Reserve::Granted);
+    }
+
+    #[test]
+    fn credentials_are_forgotten_per_login() {
+        let g = AuthGuard::default();
+        g.cache_ok([1; 32], "jan@x.pl", 300);
+        g.cache_ok([2; 32], "ewa@x.pl", 300);
+        assert_eq!(g.uncache_login("Jan@x.pl"), 1);
+        assert!(!g.is_cached(&[1; 32]) && g.is_cached(&[2; 32]));
     }
 }

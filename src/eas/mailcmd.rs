@@ -10,12 +10,12 @@ use super::sync::{parse_server_id, server_id};
 use super::{Ctx, Reply};
 use crate::backend::{mime, smtp, Kind, FT_CALENDAR, FT_SENT};
 use crate::db;
-use crate::util::{html_escape, html_to_text};
+use crate::util::{html_escape, html_to_text, log_safe};
 use crate::wbxml::Element;
 
 fn fail(ctx: &mut Ctx, status: u32, why: &str) -> Reply {
     ctx.status = format!("error: {why}");
-    tracing::warn!(user = %ctx.user(), cmd = %ctx.req.cmd, "send failed: {why}");
+    tracing::warn!(user = %ctx.user(), cmd = %ctx.req.cmd, "send failed: {}", log_safe(why, 500));
     if ctx.req.ver() >= 140 {
         Reply::Wbxml(
             Element::new(&format!("ComposeMail:{}", ctx.req.cmd))
@@ -67,6 +67,8 @@ pub async fn send_mail(ctx: &mut Ctx, req: Option<Element>, body: &[u8]) -> Resu
             false,
         ),
     };
+    // one kind of line ending, so that every parser sees the same headers
+    let mime_raw = mime::normalize_newlines(&mime_raw);
     if mime_raw.is_empty() {
         return Ok(fail(ctx, 107, "empty MIME"));
     }
@@ -101,7 +103,9 @@ pub async fn send_mail(ctx: &mut Ctx, req: Option<Element>, body: &[u8]) -> Resu
                 {
                     match ctx.sess.fetch_mail(folder.path(), uid).await {
                         Ok(m) => original = Some((folder, uid, m.body)),
-                        Err(e) => return Ok(fail(ctx, 110, &format!("source fetch failed: {e:#}"))),
+                        Err(e) => {
+                            return Ok(fail(ctx, 110, &format!("source fetch failed: {e:#}")))
+                        }
                     }
                 }
             }
@@ -127,23 +131,21 @@ pub async fn send_mail(ctx: &mut Ctx, req: Option<Element>, body: &[u8]) -> Resu
         .map(|s| s.to_string());
     match from_hdr {
         None => {
+            out = mime::strip_headers(&out, &["From", "Sender"]);
             out = mime::prepend_headers(&out, &[("From".into(), from_addr.clone())]);
         }
-        Some(f) if ctx.s.smtp.enforce_from && !f.eq_ignore_ascii_case(&from_addr) => {
-            let name = msg
-                .from()
-                .and_then(|f| f.first())
-                .and_then(|a| a.name())
-                .map(|n| n.to_string());
-            out = mime::strip_headers(&out, &["From"]);
-            let v = match name {
-                Some(n) => format!("{} <{}>", mime::encode_word(&n), from_addr),
-                None => from_addr.clone(),
-            };
+        Some(f) if ctx.s.smtp.enforce_from => {
+            let first = msg.from().and_then(|f| f.first());
+            // Always replaced, even if the address looks right: a message may carry several
+            // From headers or addresses, and recipients may show another one than we checked.
+            out = mime::strip_headers(&out, &["From", "Sender"]);
+            let v = mime::mailbox(first.and_then(|a| a.name()), &from_addr);
             out = mime::prepend_headers(&out, &[("From".into(), v)]);
-            tracing::info!(user = %ctx.user(), "From header {f} replaced with {from_addr}");
+            if !f.eq_ignore_ascii_case(&from_addr) {
+                tracing::info!(user = %ctx.user(), "From header {} replaced with {from_addr}", log_safe(&f, 200));
+            }
         }
-        _ => {}
+        Some(_) => {}
     }
     if msg.date().is_none() {
         out = mime::prepend_headers(&out, &[("Date".into(), chrono::Utc::now().to_rfc2822())]);
@@ -185,7 +187,9 @@ pub async fn send_mail(ctx: &mut Ctx, req: Option<Element>, body: &[u8]) -> Resu
                 }
             }
             Ok(None) => tracing::warn!(user = %ctx.user(), "no Sent folder found; copy not saved"),
-            Err(e) => tracing::warn!(user = %ctx.user(), "looking up Sent folder failed; copy not saved: {e:#}"),
+            Err(e) => {
+                tracing::warn!(user = %ctx.user(), "looking up Sent folder failed; copy not saved: {e:#}")
+            }
         }
     }
     if let Some((folder, uid, _)) = &original {

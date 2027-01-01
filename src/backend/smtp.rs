@@ -62,8 +62,11 @@ pub async fn send(
             };
             let transport = b.build();
             let env = Envelope::new(Some(from_addr), to).context("invalid envelope")?;
+            // SMTP knows only CRLF: a bare LF or CR around a dot could end the message early and
+            // turn the rest of it into SMTP commands (smuggling).
+            let raw = crate::backend::mime::normalize_newlines(raw);
             transport
-                .send_raw(&env, raw)
+                .send_raw(&env, &raw)
                 .await
                 .map_err(|e| anyhow!("SMTP: {e}"))?;
             Ok(())

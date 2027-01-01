@@ -635,8 +635,18 @@ impl ImapConn {
             let mut it = items.iter();
             while let (Some(k), Some(val)) = (it.next(), it.next()) {
                 match k.as_str().unwrap_or_default().to_ascii_uppercase().as_str() {
-                    "UID" => info.uid = val.as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
-                    "RFC822.SIZE" => info.size = val.as_u64().map(|n| n.min(u32::MAX as u64) as u32).unwrap_or(0),
+                    "UID" => {
+                        info.uid = val
+                            .as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .unwrap_or(0)
+                    }
+                    "RFC822.SIZE" => {
+                        info.size = val
+                            .as_u64()
+                            .map(|n| n.min(u32::MAX as u64) as u32)
+                            .unwrap_or(0)
+                    }
                     "FLAGS" => {
                         info.flags = val.as_list().iter().filter_map(|f| f.as_str()).collect()
                     }
@@ -686,8 +696,18 @@ impl ImapConn {
             while let (Some(k), Some(val)) = (it.next(), it.next()) {
                 let key = k.as_str().unwrap_or_default().to_ascii_uppercase();
                 match key.as_str() {
-                    "UID" => m.uid = val.as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
-                    "RFC822.SIZE" => m.size = val.as_u64().map(|n| n.min(u32::MAX as u64) as u32).unwrap_or(0),
+                    "UID" => {
+                        m.uid = val
+                            .as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .unwrap_or(0)
+                    }
+                    "RFC822.SIZE" => {
+                        m.size = val
+                            .as_u64()
+                            .map(|n| n.min(u32::MAX as u64) as u32)
+                            .unwrap_or(0)
+                    }
                     "FLAGS" => m.flags = val.as_list().iter().filter_map(|f| f.as_str()).collect(),
                     "INTERNALDATE" => {
                         m.internal_date = val.as_str().and_then(|s| {
@@ -966,6 +986,9 @@ impl ImapConn {
             if !(m.contains("IMAP NO") || m.contains("IMAP BAD")) {
                 self.broken = true;
             }
+            if secret && is_temporary_refusal(&m) {
+                return Err(anyhow!("IMAP login temporarily unavailable"));
+            }
             if secret {
                 return Err(anyhow!("{}", m.split(':').next().unwrap_or("IMAP error")));
             }
@@ -1063,6 +1086,21 @@ impl ImapConn {
             return Ok(buf);
         }
     }
+}
+
+/// RFC 5530 response codes that say nothing about the password (authentication backend down,
+/// connection or quota limits). Counting them as wrong passwords would lock everybody out.
+fn is_temporary_refusal(msg: &str) -> bool {
+    let m = msg.to_ascii_uppercase();
+    [
+        "[UNAVAILABLE]",
+        "[INUSE]",
+        "[LIMIT]",
+        "[SERVERBUG]",
+        "[CONTACTADMIN]",
+    ]
+    .iter()
+    .any(|c| m.contains(c))
 }
 
 /// Classify one line received during IDLE.

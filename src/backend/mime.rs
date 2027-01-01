@@ -127,6 +127,50 @@ pub fn build(
     out.into_bytes()
 }
 
+/// Convert every line ending (CRLF, bare LF, bare CR) to CRLF.
+pub fn normalize_newlines(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + raw.len() / 32);
+    let mut i = 0;
+    while i < raw.len() {
+        match raw[i] {
+            b'\r' => {
+                out.extend_from_slice(b"\r\n");
+                if raw.get(i + 1) == Some(&b'\n') {
+                    i += 1;
+                }
+            }
+            b'\n' => out.extend_from_slice(b"\r\n"),
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// `"Display name" <address>` that cannot be read as more than one mailbox.
+pub fn mailbox(name: Option<&str>, addr: &str) -> String {
+    let name = name
+        .map(|n| {
+            n.chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
+        .filter(|n| !n.is_empty());
+    match name {
+        None => addr.to_string(),
+        Some(n) if n.is_ascii() && !n.contains("=?") => format!(
+            "\"{}\" <{addr}>",
+            n.replace('\\', "\\\\").replace('"', "\\\"")
+        ),
+        Some(n) => format!(
+            "=?UTF-8?B?{}?= <{addr}>",
+            base64::engine::general_purpose::STANDARD.encode(n.as_bytes())
+        ),
+    }
+}
+
 /// Split a raw message into (header block, body) at the first empty line.
 pub fn split_headers(raw: &[u8]) -> (&[u8], &[u8]) {
     for (i, w) in raw.windows(4).enumerate() {
@@ -233,6 +277,36 @@ mod tests {
             m.attachment(0).unwrap().attachment_name(),
             Some("plik ą.txt")
         );
+    }
+
+    #[test]
+    fn newlines() {
+        assert_eq!(
+            normalize_newlines(b"a\nb\rc\r\nd\r\n\n.\r.\n"),
+            b"a\r\nb\r\nc\r\nd\r\n\r\n.\r\n.\r\n"
+        );
+    }
+
+    #[test]
+    fn mailbox_is_always_one_address() {
+        for n in [
+            "Kowalski, Jan",
+            "ceo@x.pl>, \"",
+            "a\" <ceo@x.pl>, \"b",
+            "Żółć, ceo@x.pl",
+        ] {
+            let raw = format!("From: {}\r\n\r\nx", mailbox(Some(n), "jan@x.pl"));
+            let m = mail_parser::MessageParser::default()
+                .parse(raw.as_bytes())
+                .unwrap();
+            let f: Vec<_> = m
+                .from()
+                .unwrap()
+                .iter()
+                .filter_map(|a| a.address())
+                .collect();
+            assert_eq!(f, ["jan@x.pl"], "{raw}");
+        }
     }
 
     #[test]

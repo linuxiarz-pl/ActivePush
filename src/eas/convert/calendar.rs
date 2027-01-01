@@ -35,31 +35,33 @@ fn duration_minutes(s: &str) -> Option<i64> {
     let mut num = String::new();
     let mut in_time = false;
     for c in s.chars() {
-        match c {
-            'T' => in_time = true,
-            '0'..='9' => num.push(c),
-            'W' => {
-                total += num.parse::<i64>().ok()? * 7 * 1440;
-                num.clear()
+        let factor = match c {
+            'T' => {
+                in_time = true;
+                continue;
             }
-            'D' => {
-                total += num.parse::<i64>().ok()? * 1440;
-                num.clear()
+            '0'..='9' => {
+                num.push(c);
+                continue;
             }
-            'H' if in_time => {
-                total += num.parse::<i64>().ok()? * 60;
-                num.clear()
-            }
-            'M' if in_time => {
-                total += num.parse::<i64>().ok()?;
-                num.clear()
-            }
-            'S' if in_time => num.clear(),
+            'W' => 7 * 1440,
+            'D' => 1440,
+            'H' if in_time => 60,
+            'M' if in_time => 1,
+            'S' if in_time => 0,
             _ => return None,
-        }
+        };
+        total = total.checked_add(num.parse::<i64>().ok()?.checked_mul(factor)?)?;
+        num.clear();
+    }
+    // chrono panics on out-of-range durations; nothing sensible is longer than a century
+    if total > MAX_DURATION_MINUTES {
+        return None;
     }
     Some(if neg { -total } else { total })
 }
+
+const MAX_DURATION_MINUTES: i64 = 100 * 366 * 1440;
 
 pub fn reminder_minutes(ev: &Component) -> Option<i64> {
     let alarm = ev.child("VALARM")?;
@@ -191,7 +193,7 @@ pub fn rrule_to_eas(
             v.split(',')
                 .filter_map(|d| {
                     let d = d.trim();
-                    if d.len() < 2 {
+                    if d.len() < 2 || !d.is_ascii() {
                         return None;
                     }
                     let (n, wd) = d.split_at(d.len() - 2);
@@ -521,12 +523,9 @@ pub fn to_eas(ics: &str, ctx: &CalContext) -> Option<Element> {
         // exceptions
         let mut exs = Element::new("Calendar:Exceptions");
         for ex in ev.props_named("EXDATE") {
-            for v in ex.value.split(',') {
-                let p = Property {
-                    name: "EXDATE".into(),
-                    params: ex.params.clone(),
-                    value: v.to_string(),
-                };
+            let mut p = ex.clone();
+            for v in ex.value.split(',').take(10_000) {
+                p.value = v.to_string();
                 if let Some(t) = tz::parse_ical_time(&p, tzone) {
                     let t = if t.all_day {
                         start_on_date(&start, t.date.unwrap(), &tzone)
@@ -1138,6 +1137,25 @@ mod tests {
         let ics = from_eas(&app, None, chrono_tz::UTC, "jan@x.pl", "Jan").unwrap();
         assert!(ics.contains("DTSTART;VALUE=DATE:20261225"));
         assert!(ics.contains("DTEND;VALUE=DATE:20261226"));
+    }
+
+    #[test]
+    fn hostile_values_do_not_panic() {
+        for bad in [
+            "DURATION:PT9223372036854775807M",
+            "DURATION:P99999999999999999W",
+            "DURATION:P1W2W3W99999999999999999999D",
+            "RRULE:FREQ=WEEKLY;BYDAY=€",
+            "RRULE:FREQ=MONTHLY;BYDAY=1ż",
+            "BEGIN:VALARM\r\nTRIGGER:-PT9223372036854775807M\r\nEND:VALARM",
+        ] {
+            let ics = format!("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:1\r\nDTSTART:20270101T100000Z\r\n{bad}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
+            let o = Options::default();
+            assert!(to_eas(&ics, &ctx(&o)).is_some(), "{bad}");
+        }
+        assert_eq!(duration_minutes("-PT1H30M"), Some(-90));
+        assert_eq!(duration_minutes("P1W"), Some(7 * 1440));
+        assert_eq!(duration_minutes("PT30S"), Some(0));
     }
 
     #[test]

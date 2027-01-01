@@ -10,10 +10,9 @@ use axum::response::{IntoResponse, Response};
 use http_body_util::BodyExt;
 
 use crate::app::App;
-use crate::backend::AuthResult;
-use crate::eas::{basic_auth, client_ip, normalize_login, user_allowed};
+use crate::eas::{basic_auth, client_ip, login, normalize_login, too_many, user_allowed};
 use crate::metrics::Event;
-use crate::util::{now, xml_escape};
+use crate::util::{log_safe, now, xml_escape};
 use crate::xmltree;
 
 const MOBILESYNC: &str =
@@ -73,7 +72,12 @@ fn request_host(peer: SocketAddr, headers: &HeaderMap, s: &crate::config::Settin
         .map(str::trim)
         .and_then(safe_host);
     forwarded
-        .or_else(|| headers.get("host").and_then(|h| h.to_str().ok()).and_then(safe_host))
+        .or_else(|| {
+            headers
+                .get("host")
+                .and_then(|h| h.to_str().ok())
+                .and_then(safe_host)
+        })
         .unwrap_or("localhost")
         .to_string()
 }
@@ -144,13 +148,11 @@ pub async fn handler(
                 .map(|(u, _)| u.chars().take(120).collect::<String>())
         })
         .unwrap_or_default();
-    let body_bytes = match http_body_util::Limited::new(body, 64 * 1024)
-        .collect()
-        .await
-    {
-        Ok(b) => b.to_bytes(),
-        Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
-    };
+    let body_bytes =
+        match crate::util::read_body(body, 64 * 1024, std::time::Duration::from_secs(30)).await {
+            Ok(b) => b,
+            Err(code) => return code.into_response(),
+        };
     let resp = inner(
         app.clone(),
         peer,
@@ -174,11 +176,12 @@ pub async fn handler(
         200 if String::from_utf8_lossy(&rbytes).contains("<ErrorCode>") => "invalid request",
         200 => "ok",
         401 => "auth required",
+        403 => "network not allowed",
         429 => "locked out",
         503 => "backend unavailable",
         _ => "error",
     };
-    tracing::info!(target: "active_push::autodiscover", ip = %ip, host = %host, path = %uri.path(), method = %method, http = code, user = %user, ua = %ua, "autodiscover {status}");
+    tracing::info!(target: "active_push::autodiscover", ip = %ip, host = %host, path = %uri.path(), method = %method, http = code, user = %user, ua = %log_safe(&ua, 120), "autodiscover {status}");
     let clip = |b: &[u8]| -> String {
         String::from_utf8_lossy(&b[..b.len().min(3000)])
             .chars()
@@ -217,13 +220,20 @@ async fn inner(
     body: Body,
 ) -> Response {
     let s = app.settings();
-    let ip = client_ip(peer, &headers, &s).to_string();
+    let client = client_ip(peer, &headers, &s);
+    let ip = client.to_string();
     app.metrics
         .c
         .autodiscover
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if !s.autodiscover.enabled {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    // Autodiscover verifies passwords, so it has to obey the same network list as ActiveSync
+    if !s.security.eas_allowed_networks.is_empty()
+        && !crate::util::ip_in_any(&client, &s.security.eas_allowed_networks)
+    {
+        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
     }
     if method != Method::POST && method != Method::GET {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
@@ -248,7 +258,7 @@ async fn inner(
         }
     };
     if !schema.is_empty() && schema != MOBILESYNC {
-        tracing::info!(ip = %ip, schema = %schema, "autodiscover: unsupported response schema (only MobileSync is served)");
+        tracing::info!(ip = %ip, schema = %log_safe(&schema, 120), "autodiscover: unsupported response schema (only MobileSync is served)");
         return xml_response(StatusCode::OK, error_xml(600, "Invalid Request"));
     }
 
@@ -257,7 +267,7 @@ async fn inner(
         if let Some((_, dom)) = email.rsplit_once('@') {
             let dom = crate::autodiag::normalize_domain(dom);
             if !s.autodiscover.serves(&dom) {
-                tracing::info!(ip = %ip, domain = %dom, "autodiscover: domain not in the configured list");
+                tracing::info!(ip = %ip, domain = %log_safe(&dom, 120), "autodiscover: domain not in the configured list");
                 return xml_response(StatusCode::OK, error_xml(600, "Invalid Request"));
             }
         }
@@ -273,18 +283,13 @@ async fn inner(
             None => return xml_response(StatusCode::OK, error_xml(600, "Invalid Request")),
         },
     };
-    let ip_key = format!("ip:{ip}");
-    let user_key = format!("user:{login}");
-    if app.auth.locked_until(&ip_key).is_some() || app.auth.locked_until(&user_key).is_some() {
-        return (StatusCode::TOO_MANY_REQUESTS, "Too many failed logins").into_response();
-    }
     if !user_allowed(&login, &s) {
         return unauthorized();
     }
     // iOS sends the same password twice: once with "user@domain" and once with the bare "user",
     // and treats a refusal of either as a failed Autodiscover. When the bare name is the local
     // part of the requested address, try the full address first (the form most IMAP servers with
-    // several domains know), then the name as given.
+    // several domains know), then the name as given. Every form tried counts for the lockouts.
     let mut login = login;
     if let Some((given, pass)) = &creds {
         let mut candidates: Vec<String> = Vec::new();
@@ -292,7 +297,7 @@ async fn inner(
             if let Some((local, _)) = email.rsplit_once('@') {
                 if local.eq_ignore_ascii_case(given) {
                     if let Some(full) = normalize_login(&email, &s) {
-                        if user_allowed(&full, &s) {
+                        if full != *given && user_allowed(&full, &s) {
                             candidates.push(full);
                         }
                     }
@@ -300,46 +305,17 @@ async fn inner(
             }
         }
         candidates.push(given.clone());
-
-        let mut accepted: Option<String> = candidates
-            .iter()
-            .find(|c| app.auth.is_cached(&app.pool.key(c, pass)))
-            .cloned();
-        if accepted.is_none() {
-            for cand in &candidates {
-                let mut sess = app.session(cand, pass);
-                match sess.authenticate().await {
-                    Ok(AuthResult::Ok) => {
-                        app.auth.success(&user_key);
-                        app.auth
-                            .cache_ok(app.pool.key(cand, pass), s.security.auth_cache_secs);
-                        sess.close().await;
-                        accepted = Some(cand.clone());
-                        break;
-                    }
-                    Ok(AuthResult::Denied) => {}
-                    Err(e) => {
-                        tracing::error!("autodiscover: backend unavailable: {e:#}");
-                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                    }
-                }
+        match login::verify(&app, &s, &candidates, pass, &client, "autodiscover").await {
+            login::Outcome::Accepted(i, sess) => {
+                login = candidates.swap_remove(i);
+                sess.close().await;
             }
-        }
-        match accepted {
-            Some(l) => login = l,
-            None => {
-                app.metrics.auth_failure();
-                if s.security.log_auth_failures {
-                    tracing::warn!(target: "active_push::auth", "authentication failed user={given} ip={ip} service=autodiscover");
-                }
-                let (m, w, lo) = (
-                    s.security.auth_fail_max,
-                    s.security.auth_fail_window_secs,
-                    s.security.lockout_secs,
-                );
-                app.auth.fail(&ip_key, m.saturating_mul(3), w, lo);
-                app.auth.fail(&user_key, m, w, lo);
-                return unauthorized();
+            login::Outcome::Denied => return unauthorized(),
+            login::Outcome::Locked(until) => return too_many(until),
+            login::Outcome::Busy => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            login::Outcome::Unavailable(e) => {
+                tracing::error!("autodiscover: backend unavailable: {e:#}");
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
         }
     }
@@ -352,7 +328,7 @@ async fn inner(
         };
         let dom = crate::autodiag::normalize_domain(dom);
         if !s.autodiscover.serves(&dom) {
-            tracing::info!(ip = %ip, domain = %dom, "autodiscover: final address domain not in the configured list");
+            tracing::info!(ip = %ip, domain = %log_safe(&dom, 120), "autodiscover: final address domain not in the configured list");
             return xml_response(StatusCode::OK, error_xml(600, "Invalid Request"));
         }
     }

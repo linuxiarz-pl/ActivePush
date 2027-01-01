@@ -8,9 +8,11 @@ Every endpoint except `/api/session`, `/api/login`, `/api/setup`, `/metrics` and
 |---|---|---|
 | GET | `/api/session` | session state, CSRF token, whether setup is required |
 | POST | `/api/setup` | `{token, username, password}` - first administrator |
-| POST | `/api/login` / `/api/logout` | sign in / out |
+| POST | `/api/login` / `/api/logout` | sign in (`{username, password, code?}`; `totp_required` in the answer asks for the code) / out |
 | POST | `/api/password` | `{current, new}` - change password (revokes other sessions) |
 | POST | `/api/sessions/revoke-others` | sign out other sessions |
+| POST | `/api/totp/begin` `{password}`, `/api/totp/enable` `{code}`, `/api/totp/disable` `{password, code}` | two-factor login |
+| POST | `/api/users/logout` | `{username}` - devices of the mailbox must log in again |
 | GET | `/api/overview` | counters (`devices_*` = physical devices, `users_*` = mailboxes, `partnerships_total`), commands, runtime, database size |
 | GET | `/api/timeseries?minutes=60` | minute buckets (up to 24 h) |
 | GET | `/api/stats/hourly?hours=168` | hourly statistics from the database |

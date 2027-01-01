@@ -23,6 +23,28 @@ const PATH_SEG: &AsciiSet = &CONTROLS
     .add(b'%')
     .add(b'\\');
 
+/// Largest response read from a DAV server.
+const MAX_RESPONSE: usize = 64 * 1024 * 1024;
+
+fn same_origin(a: &url::Url, b: &url::Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// URL path of one resource of a collection (decoded path + item name sent by a device).
+pub fn item_path(collection: &str, item: &str) -> Result<String> {
+    // `.` and `..` would address the collection itself or its parent
+    if item.is_empty() || item == "." || item == ".." || item.contains(['/', '\\']) {
+        bail!("item not found");
+    }
+    Ok(format!(
+        "{}{}",
+        encode_path(collection),
+        encode_segment(item)
+    ))
+}
+
 pub fn encode_segment(s: &str) -> String {
     utf8_percent_encode(s, PATH_SEG).to_string()
 }
@@ -55,7 +77,7 @@ pub struct DavClient {
     http: Client,
     base: url::Url,
     user: String,
-    pass: String,
+    pass: zeroize::Zeroizing<String>,
 }
 
 impl DavClient {
@@ -63,7 +85,19 @@ impl DavClient {
         let mut b = Client::builder()
             .timeout(Duration::from_secs(timeout_secs.max(5)))
             .connect_timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::limited(3))
+            .redirect(reqwest::redirect::Policy::custom(|a| {
+                let same = a
+                    .previous()
+                    .first()
+                    .is_some_and(|p| same_origin(p, a.url()));
+                if !same {
+                    a.error("DAV redirect to a different host refused")
+                } else if a.previous().len() > 3 {
+                    a.error("too many DAV redirects")
+                } else {
+                    a.follow()
+                }
+            }))
             .user_agent(concat!("ActivePush/", env!("CARGO_PKG_VERSION")))
             .pool_idle_timeout(Duration::from_secs(60));
         if !verify {
@@ -78,16 +112,14 @@ impl DavClient {
             http,
             base,
             user: user.to_string(),
-            pass: pass.to_string(),
+            pass: zeroize::Zeroizing::new(pass.to_string()),
         })
     }
 
     fn url(&self, href: &str) -> Result<url::Url> {
         let u = self.base.join(href)?;
-        // never follow hrefs to other hosts (SSRF protection)
-        if u.host_str() != self.base.host_str()
-            || u.port_or_known_default() != self.base.port_or_known_default()
-        {
+        // never send credentials to another origin (SSRF, downgrade to plain HTTP)
+        if !same_origin(&u, &self.base) {
             bail!("DAV href points to a different host");
         }
         Ok(u)
@@ -106,7 +138,7 @@ impl DavClient {
         let mut rb = self
             .http
             .request(m, self.url(href)?)
-            .basic_auth(&self.user, Some(&self.pass));
+            .basic_auth(&self.user, Some(self.pass.as_str()));
         if let Some(d) = depth {
             rb = rb.header("Depth", d);
         }
@@ -116,16 +148,24 @@ impl DavClient {
         if let Some(b) = body {
             rb = rb.header("Content-Type", content_type).body(b);
         }
-        let resp = rb
+        let mut resp = rb
             .send()
             .await
             .with_context(|| format!("DAV {method} {href}"))?;
         let status = resp.status();
         let headers = resp.headers().clone();
-        let text = resp
-            .text()
+        let mut data: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .with_context(|| format!("DAV {method} {href} response body"))?;
+            .with_context(|| format!("DAV {method} {href} response body"))?
+        {
+            if data.len() + chunk.len() > MAX_RESPONSE {
+                bail!("DAV {method} {href}: response too large");
+            }
+            data.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8_lossy(&data).into_owned();
         if status == StatusCode::UNAUTHORIZED {
             bail!("DAV authentication failed");
         }
@@ -574,6 +614,18 @@ pub fn encode_path(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_configured_origin() {
+        let c = DavClient::new(Client::new(), "https://dav.x.pl", "u", "p").unwrap();
+        assert!(c.url("/cal/a.ics").is_ok());
+        assert!(c.url("https://dav.x.pl:443/cal/").is_ok());
+        assert!(c.url("http://dav.x.pl:443/cal/").is_err());
+        assert!(c.url("https://evil.pl/cal/").is_err());
+        assert!(item_path("/cal/", "..").is_err() && item_path("/cal/", "").is_err());
+        assert!(item_path("/cal/", "../x").is_err());
+        assert_eq!(item_path("/c d/", "a b.ics").unwrap(), "/c%20d/a%20b.ics");
+    }
+
     #[test]
     fn paths() {
         assert_eq!(normalize_dir("/a/b%20c"), "/a/b c/");

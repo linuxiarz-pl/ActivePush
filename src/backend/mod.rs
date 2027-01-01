@@ -111,6 +111,9 @@ pub enum RawItem {
 
 // ------------------------------------------------------------------ IMAP pool
 
+/// Message data requested with one IMAP command.
+const FETCH_BATCH: usize = 32 * 1024 * 1024;
+
 pub type PoolKey = [u8; 32];
 
 pub struct ImapPool {
@@ -154,6 +157,11 @@ impl ImapPool {
         if v.len() < max {
             v.push(conn);
         }
+    }
+
+    /// Close the pooled connections of one set of credentials.
+    pub fn remove(&self, key: &PoolKey) {
+        self.inner.lock().unwrap().remove(key);
     }
 
     pub fn clear(&self) {
@@ -239,18 +247,15 @@ impl Session {
         self.pool_key
     }
 
-    /// Authenticate against IMAP (or reuse a pooled authenticated connection).
+    /// Verify the credentials with a new IMAP login. Pooled connections prove nothing here:
+    /// they stay logged in after the password was changed or the account was disabled.
     pub async fn authenticate(&mut self) -> Result<AuthResult> {
-        let idle = Duration::from_secs(self.settings.imap.pool_idle_secs);
-        if let Some(c) = self.pool.take(&self.pool_key, idle) {
-            self.imap = Some(c);
-            return Ok(AuthResult::Ok);
-        }
         let mut c = ImapConn::connect(&self.settings.imap).await?;
         if c.login(&self.login, &self.password).await? {
             self.imap = Some(c);
             Ok(AuthResult::Ok)
         } else {
+            self.pool.remove(&self.pool_key);
             c.logout().await;
             Ok(AuthResult::Denied)
         }
@@ -638,38 +643,111 @@ impl Session {
     // -------------------------------------------------------------- fetch
 
     pub async fn fetch(&mut self, folder: &BFolder, ids: &[String]) -> Result<Vec<RawItem>> {
+        Ok(self.fetch_batch(folder, ids, usize::MAX).await?.0)
+    }
+
+    /// Fetch items until `max_bytes` of data are in memory (always at least one). The second
+    /// list names the items that were left out for the next request.
+    pub async fn fetch_batch(
+        &mut self,
+        folder: &BFolder,
+        ids: &[String],
+        max_bytes: usize,
+    ) -> Result<(Vec<RawItem>, Vec<String>)> {
         if ids.is_empty() {
-            return Ok(vec![]);
+            return Ok((vec![], vec![]));
         }
+        let mut out = Vec::new();
+        let mut deferred = Vec::new();
+        let mut used = 0usize;
         match folder.kind() {
             Kind::Mail => {
+                let max_mail = (self.settings.sync.max_mail_mb as usize).saturating_mul(1 << 20);
                 let uids: Vec<u32> = ids.iter().filter_map(|i| i.parse().ok()).collect();
                 let c = self.imap().await?;
                 c.select(folder.path()).await?;
-                let mut out = Vec::new();
-                for chunk in uids.chunks(25) {
-                    for m in c.uid_fetch_full(&uid_set(chunk)).await? {
+                // sizes first: message bodies come from strangers and are held in memory
+                let mut sizes: HashMap<u32, usize> = HashMap::new();
+                for chunk in uids.chunks(5000) {
+                    for i in c.uid_fetch_flags(&uid_set(chunk)).await? {
+                        sizes.insert(i.uid, i.size as usize);
+                    }
+                }
+                let mut batches: Vec<Vec<u32>> = vec![vec![]];
+                let mut batch_bytes = 0usize;
+                let mut oversized = Vec::new();
+                for uid in uids {
+                    let Some(size) = sizes.get(&uid).copied() else {
+                        continue; // vanished
+                    };
+                    if size > max_mail {
+                        oversized.push(uid);
+                        continue;
+                    }
+                    if !deferred.is_empty() || (used > 0 && used.saturating_add(size) > max_bytes) {
+                        deferred.push(uid.to_string());
+                        continue;
+                    }
+                    used = used.saturating_add(size);
+                    let full = batches.last().is_some_and(|b| {
+                        b.len() >= 25 || (!b.is_empty() && batch_bytes + size > FETCH_BATCH)
+                    });
+                    if full {
+                        batches.push(vec![]);
+                        batch_bytes = 0;
+                    }
+                    batch_bytes += size;
+                    if let Some(b) = batches.last_mut() {
+                        b.push(uid);
+                    }
+                }
+                for b in batches.iter().filter(|b| !b.is_empty()) {
+                    for m in c.uid_fetch_full(&uid_set(b)).await? {
                         out.push(RawItem::Mail(m));
                     }
                 }
-                Ok(out)
+                for uid in oversized {
+                    for mut m in c.uid_fetch_headers(&uid.to_string()).await? {
+                        tracing::info!(
+                            uid,
+                            size = m.size,
+                            "message above sync.max_mail_mb, sending headers only"
+                        );
+                        m.body = mime::strip_headers(
+                            &m.body,
+                            &["Content-Type", "Content-Transfer-Encoding", "MIME-Version"],
+                        );
+                        m.body.extend_from_slice(
+                            format!(
+                                "[This message ({} MB) is too large for mobile synchronisation. Open it in webmail or a desktop client.]\r\n",
+                                m.size >> 20
+                            )
+                            .as_bytes(),
+                        );
+                        out.push(RawItem::Mail(m));
+                    }
+                }
             }
             k => {
                 let c = self.dav_for(k)?;
-                let base = folder.path().to_string();
-                let hrefs: Vec<String> = ids
-                    .iter()
-                    .map(|id| format!("{}{}", dav::encode_path(&base), dav::encode_segment(id)))
-                    .collect();
+                let base = dav::encode_path(folder.path());
                 let dk = if k == Kind::Contacts {
                     DavKind::AddressBook
                 } else {
                     DavKind::Calendar
                 };
-                let mut out = Vec::new();
-                for chunk in hrefs.chunks(50) {
-                    for r in c.multiget(&dav::encode_path(&base), chunk, dk).await? {
+                for chunk in ids.chunks(50) {
+                    if used > max_bytes {
+                        deferred.extend(chunk.iter().cloned());
+                        continue;
+                    }
+                    let hrefs = chunk
+                        .iter()
+                        .map(|id| dav::item_path(folder.path(), id))
+                        .collect::<Result<Vec<_>>>()?;
+                    for r in c.multiget(&base, &hrefs, dk).await? {
                         if let Some(d) = r.data {
+                            used = used.saturating_add(d.len());
                             out.push(RawItem::Dav {
                                 id: dav::last_segment(&r.href),
                                 etag: r.etag,
@@ -678,9 +756,9 @@ impl Session {
                         }
                     }
                 }
-                Ok(out)
             }
         }
+        Ok((out, deferred))
     }
 
     pub async fn fetch_mail(&mut self, mailbox: &str, uid: u32) -> Result<imap::FetchedMessage> {
@@ -695,11 +773,7 @@ impl Session {
 
     pub async fn fetch_dav(&mut self, folder: &BFolder, id: &str) -> Result<dav::Resource> {
         let c = self.dav_for(folder.kind())?;
-        let href = format!(
-            "{}{}",
-            dav::encode_path(folder.path()),
-            dav::encode_segment(id)
-        );
+        let href = dav::item_path(folder.path(), id)?;
         c.get(&href).await
     }
 
@@ -798,7 +872,12 @@ impl Session {
             return Ok(new_uid);
         }
         if !need_fallback {
-            tracing::warn!(uid, src = src.path(), dst = dst.path(), "IMAP server omitted COPYUID despite UIDPLUS");
+            tracing::warn!(
+                uid,
+                src = src.path(),
+                dst = dst.path(),
+                "IMAP server omitted COPYUID despite UIDPLUS"
+            );
             return Ok(None);
         }
 
@@ -813,7 +892,12 @@ impl Session {
             return Ok(candidates.first().copied());
         }
         if candidates.is_empty() {
-            tracing::warn!(uid, src = src.path(), dst = dst.path(), "moved message destination UID not found");
+            tracing::warn!(
+                uid,
+                src = src.path(),
+                dst = dst.path(),
+                "moved message destination UID not found"
+            );
             return Ok(None);
         }
 
@@ -888,11 +972,7 @@ impl Session {
                 (format!("{}.{ext}", uuid::Uuid::new_v4()), true)
             }
         };
-        let href = format!(
-            "{}{}",
-            dav::encode_path(folder.path()),
-            dav::encode_segment(&id)
-        );
+        let href = dav::item_path(folder.path(), &id)?;
         let ct = if folder.kind() == Kind::Contacts {
             "text/vcard; charset=utf-8"
         } else {
@@ -915,11 +995,7 @@ impl Session {
 
     pub async fn dav_delete(&mut self, folder: &BFolder, id: &str) -> Result<()> {
         let c = self.dav_for(folder.kind())?;
-        let href = format!(
-            "{}{}",
-            dav::encode_path(folder.path()),
-            dav::encode_segment(id)
-        );
+        let href = dav::item_path(folder.path(), id)?;
         c.delete(&href, None).await
     }
 

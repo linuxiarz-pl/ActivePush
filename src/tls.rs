@@ -95,14 +95,17 @@ impl ServerCertVerifier for NoVerify {
 /// Load a PEM certificate chain + key for the optional built-in HTTPS listeners.
 pub fn server_config(cert_path: &str, key_path: &str) -> anyhow::Result<Arc<rustls::ServerConfig>> {
     use anyhow::Context;
-    let certs = rustls_pemfile::certs(&mut std::io::BufReader::new(
-        std::fs::File::open(cert_path).with_context(|| format!("open {cert_path}"))?,
-    ))
-    .collect::<Result<Vec<_>, _>>()?;
-    let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(
-        std::fs::File::open(key_path).with_context(|| format!("open {key_path}"))?,
-    ))?
-    .ok_or_else(|| anyhow::anyhow!("no private key in {key_path}"))?;
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::PrivateKeyDer;
+    let certs = CertificateDer::pem_file_iter(cert_path)
+        .with_context(|| format!("open {cert_path}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .with_context(|| format!("read certificates from {cert_path}"))?;
+    if certs.is_empty() {
+        anyhow::bail!("no certificate in {cert_path}");
+    }
+    let key = PrivateKeyDer::from_pem_file(key_path)
+        .with_context(|| format!("read private key from {key_path}"))?;
     let mut cfg = rustls::ServerConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()

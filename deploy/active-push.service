@@ -20,6 +20,11 @@ RestartSec=3
 KillSignal=SIGTERM
 TimeoutStopSec=30
 LimitNOFILE=65536
+# A runaway request must not take the whole mail host down. Raise both for large installations
+# (systemctl edit active-push).
+MemoryHigh=1536M
+MemoryMax=2G
+TasksMax=1024
 
 StateDirectory=active-push
 StateDirectoryMode=0700

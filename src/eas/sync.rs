@@ -16,6 +16,8 @@ use crate::db;
 use crate::wbxml::Element;
 
 pub const DEFAULT_WINDOW: u32 = 100;
+/// Item data held in memory for one collection of a Sync response.
+const MAX_SYNC_BYTES: usize = 64 * 1024 * 1024;
 
 // ------------------------------------------------------------------ server ids
 
@@ -561,10 +563,7 @@ async fn sync_collection(ctx: &mut Ctx, c: &ColReq, budget: &mut u32) -> Result<
                         );
                         continue;
                     };
-                    let fetched = ctx
-                        .sess
-                        .fetch(&folder, std::slice::from_ref(&id))
-                        .await?;
+                    let fetched = ctx.sess.fetch(&folder, std::slice::from_ref(&id)).await?;
                     let mut el =
                         Element::new("AirSync:Fetch").with_text("AirSync:ServerId", sid.clone());
                     match fetched
@@ -687,7 +686,16 @@ async fn sync_collection(ctx: &mut Ctx, c: &ColReq, budget: &mut u32) -> Result<
             .collect();
         let mut fetched: HashMap<String, RawItem> = HashMap::new();
         if !fetch_ids.is_empty() {
-            for raw in ctx.sess.fetch(&folder, &fetch_ids).await? {
+            let (raws, deferred) = ctx
+                .sess
+                .fetch_batch(&folder, &fetch_ids, MAX_SYNC_BYTES)
+                .await?;
+            if !deferred.is_empty() {
+                // the rest follows with the next request
+                more = true;
+                fetch_ids.retain(|id| !deferred.contains(id));
+            }
+            for raw in raws {
                 let id = match &raw {
                     RawItem::Mail(m) => m.uid.to_string(),
                     RawItem::Dav { id, .. } => id.clone(),
@@ -698,8 +706,10 @@ async fn sync_collection(ctx: &mut Ctx, c: &ColReq, budget: &mut u32) -> Result<
         for id in fetch_ids {
             let (fp, is_add) = fps.get(&id).cloned().unwrap_or_default();
             let sid = server_id(ctx, &c.id, &folder.id, &id).await?;
-            match fetched
-                .get(&id)
+            // taken out of the map: the raw message is freed as soon as it is converted
+            let raw = fetched.remove(&id);
+            match raw
+                .as_ref()
                 .and_then(|raw| convert_raw(ctx, &c.id, kind, raw, &opts))
             {
                 Some(app) => {
@@ -713,7 +723,7 @@ async fn sync_collection(ctx: &mut Ctx, c: &ColReq, budget: &mut u32) -> Result<
                             .with_text("AirSync:ServerId", sid)
                             .with(app),
                     );
-                    let fp = match fetched.get(&id) {
+                    let fp = match &raw {
                         Some(RawItem::Mail(m)) => crate::backend::mail_fingerprint(&m.flags),
                         Some(RawItem::Dav { etag, .. }) => etag.clone(),
                         None => fp,
@@ -722,7 +732,7 @@ async fn sync_collection(ctx: &mut Ctx, c: &ColReq, budget: &mut u32) -> Result<
                     sent += 1;
                 }
                 None => {
-                    if fetched.contains_key(&id) {
+                    if raw.is_some() {
                         // unconvertible item: remember it so we don't loop on it
                         tracing::warn!(user = %ctx.user(), collection = %c.id, item = %id, "item could not be converted, skipping");
                         st.items.insert(id, fp);
@@ -820,7 +830,23 @@ pub fn diff(known: &BTreeMap<String, String>, listing: &Listing, kind: Kind) -> 
     }
 }
 
+/// Convert one item. A panic in a converter is contained to the item (it is then skipped like
+/// any other unconvertible item); otherwise one odd event would stop the folder for good.
 pub fn convert_raw(
+    ctx: &Ctx,
+    collection: &str,
+    kind: Kind,
+    raw: &RawItem,
+    opts: &Options,
+) -> Option<Element> {
+    let run = std::panic::AssertUnwindSafe(|| convert_item(ctx, collection, kind, raw, opts));
+    std::panic::catch_unwind(run).unwrap_or_else(|_| {
+        tracing::error!(user = %ctx.user(), collection, ?kind, "converter panicked on an item");
+        None
+    })
+}
+
+fn convert_item(
     ctx: &Ctx,
     collection: &str,
     kind: Kind,
@@ -947,7 +973,10 @@ pub async fn get_item_estimate(ctx: &mut Ctx, req: Option<Element>) -> Result<Re
         let filter_req = c
             .child("AirSync:Options")
             .map(|o| Options::parse(o).filter_type)
-            .or_else(|| c.child_u32("AirSync:FilterType").and_then(|f| u8::try_from(f).ok()))
+            .or_else(|| {
+                c.child_u32("AirSync:FilterType")
+                    .and_then(|f| u8::try_from(f).ok())
+            })
             .unwrap_or(0);
         let resp = |status: &str, est: Option<usize>| {
             let mut col = Element::new("GetItemEstimate:Collection")

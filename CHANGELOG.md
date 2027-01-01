@@ -1,5 +1,65 @@
 # Changelog
 
+## 0.1.14 - 2027-01-01
+
+Security release: fixes all findings of an audit of 0.1.13. Upgrading is recommended for every installation.
+
+**Please read before upgrading**
+
+- After an acknowledged remote wipe the device stays **blocked**; use *Unblock* to let it sync again.
+- Saving settings is refused when passwords would go to a backend on another host without TLS or without certificate
+  verification. Existing installations keep running and log a warning; enable TLS or tick *Allow backends without
+  TLS* (`security.allow_insecure_backends`).
+- Panel sessions end 12 hours after the login (`panel.session_max_hours`).
+- `smtp.sendmail_path` can no longer be changed in the panel, only with `active-push config apply`.
+- Building needs Rust 1.94 or newer. The service gets memory and task limits (`MemoryMax=2G`).
+- fail2ban users: replace the filter with the one in `docs/SECURITY.md`.
+
+**Fixed - high**
+
+- A crafted invitation (`text/calendar` part) in an incoming mail could block server threads for minutes; line
+  unfolding is now linear and invitations above 1 MB are treated as attachments.
+- WBXML string table references could expand a small request to gigabytes of memory; decoded text is now bounded.
+- A changed password or disabled account kept working for as long as a device stayed active, because pooled IMAP
+  connections were accepted as proof. Expired credentials are now always verified with a new IMAP login.
+- The password guessing limit could be bypassed with parallel requests, by rotating IPv6 addresses and through
+  Autodiscover. Attempts in progress now count, IPv6 is counted per /64, and Autodiscover uses the same counters and
+  obeys `security.eas_allowed_networks`.
+
+**Fixed - medium**
+
+- Unauthenticated clients could forge log lines and make fail2ban ban other addresses.
+- Anyone could lock a mailbox out with a few wrong passwords. Lockouts now apply per account *and* network; verified
+  credentials and networks the user has logged in from are not affected by attempts from elsewhere.
+- IMAP answers such as `NO [UNAVAILABLE]` were counted as wrong passwords; they now give HTTP 503.
+- Remote wipe is enforced with provisioning switched off, an acknowledgement is only accepted after the wipe was sent,
+  and a block or wipe applies to both login forms (`jan` and `jan@default-domain`).
+- SMTP smuggling through bare LF/CR in messages (lettre RUSTSEC-2026-0561): lettre updated, line endings normalised.
+- `smtp.enforce_from` could be bypassed with a second `From` header or address, or with `Sender`.
+- Calendar items with absurd `DURATION` or non-ASCII `BYDAY` stopped the synchronisation of the whole calendar. A
+  converter failure now skips only the affected item.
+- HTML to text conversion took quadratic time for text with many `&`.
+- Sync responses hold at most 64 MB of messages in memory; messages above `sync.max_mail_mb` (100) are sent as headers
+  with a notice.
+
+**Fixed - low**
+
+- Failed panel logins no longer store arbitrary names; audit entries are limited in size; panel login body limit 8 KB.
+- DAV: no credentials to another scheme/host, also after redirects; response size limit; `.` and `..` item ids refused.
+- The client address is taken from the last of several `X-Forwarded-For` lines.
+- Access lists, policies and lockouts treat `jan` and `jan@default-domain` as one account.
+- Time limits for request bodies, connection limits, warning when ActiveSync listens without TLS on a public address.
+- Blocking a mailbox ends its hanging Pings immediately. Log output is free of colour codes unless written to a terminal.
+
+**New**
+
+- Two-factor login (TOTP) for the panel; `active-push admin disable-totp --username NAME` for a lost phone.
+- Mailboxes page: *Log out* makes all devices of a mailbox prove their password again.
+- `build-release.sh` runs `cargo audit` and the security regression tests, and signs artifacts with `SIGN_KEY=...`.
+- `tools/dev/seed-backends.py` creates the data the end-to-end test expects.
+
+Dependencies: lettre 0.11.27, quick-xml 0.43, serde_json 1.0.158, url 2.5.9, sqlx 0.9 (SQLite 3.5x), rustls-pemfile removed.
+
 ## 0.1.13 - 2026-11-24
 
 - Instant push: hanging Ping/Sync requests are woken by the IMAP server itself instead of waiting for the next

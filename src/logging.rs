@@ -127,6 +127,8 @@ pub fn init(ring: Arc<LogRing>, json: bool) {
             .with(
                 tracing_subscriber::fmt::layer()
                     .with_target(false)
+                    // colour codes only for people: journald and fail2ban want plain text
+                    .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
                     .with_filter(filter),
             )
             .init();

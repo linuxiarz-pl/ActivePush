@@ -119,6 +119,10 @@ impl App {
         self.pool.clear();
         self.push.reset();
         self.auth.clear_cache();
+        // access lists may have changed: do not wait for the heartbeat of hanging requests
+        let s = self.settings();
+        self.metrics
+            .ping_interrupt_users(|u| !crate::eas::user_allowed(u, &s));
     }
 
     pub async fn update_settings(&self, s: Settings) -> anyhow::Result<i64> {
@@ -132,11 +136,25 @@ impl App {
         s: Settings,
         expected_revision: i64,
     ) -> anyhow::Result<Option<i64>> {
-        let Some(rev) = db::save_settings_if_revision(&self.db, &s, expected_revision).await? else {
+        let Some(rev) = db::save_settings_if_revision(&self.db, &s, expected_revision).await?
+        else {
             return Ok(None);
         };
         self.apply_settings(s, rev);
         Ok(Some(rev))
+    }
+
+    /// Make every device of a login prove its password again.
+    pub fn logout_user(&self, login: &str) -> usize {
+        let s = self.settings();
+        let want = s.canonical_login(login);
+        let mut n = self.auth.uncache_login(login);
+        if let Some(alias) = s.login_alias(login) {
+            n += self.auth.uncache_login(&alias);
+        }
+        self.metrics
+            .ping_interrupt_users(|u| s.canonical_login(u).eq_ignore_ascii_case(&want));
+        n
     }
 
     fn http_clients(&self, s: &Settings) -> (Option<reqwest::Client>, Option<reqwest::Client>) {
